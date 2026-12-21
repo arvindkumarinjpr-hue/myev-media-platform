@@ -171,5 +171,8 @@ export const BLOG_DRAFT_AGENT_V1: AgentDefinition<BlogDraftAgentInput, BlogDraft
   buildPrompt,
   // FROZEN — FRD §21.1 "Queue job timeout — Blog draft generation | 5 min".
   timeoutMs: 300_000,
-  executionPolicy: { maxAttempts: 3 },
+  // Audit remediation: an explicit output budget. Without one every agent
+  // fell back to the provider default (2048 tokens), which truncates
+  // long-form output mid-JSON.
+  executionPolicy: { maxAttempts: 3, generationDefaults: { maxTokens: 12000 } },
 };

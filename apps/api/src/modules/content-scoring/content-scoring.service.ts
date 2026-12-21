@@ -83,10 +83,17 @@ export class ContentScoringService {
       throw err;
     }
 
-    const kpContext = await this.loadKnowledgePackContext(workspaceId);
+    // Audit remediation: a pipeline-managed blog is scored against ITS OWN
+    // target — the brief's primary keyword and the Knowledge Pack version
+    // the pipeline pinned — not against whichever keyword happens to be
+    // first in the workspace's currently-active pack (which made the SEO
+    // score, a hard review gate, measure an unrelated keyword).
+    const pipelineTarget = readBlogPipelineScoringTarget(item.metadata);
+    const kpContext = await this.loadKnowledgePackContext(workspaceId, pipelineTarget.knowledgePackPublicId);
     const scoringInput = this.inputBuilder.build(
       { contentType: item.contentType, title: item.title, currentVersionBody: item.currentVersion?.body ?? {} },
       kpContext,
+      { primaryKeyword: pipelineTarget.primaryKeyword, secondaryKeywords: pipelineTarget.secondaryKeywords },
     );
 
     const result = this.engine.score(scoringInput, dimension);
@@ -171,6 +178,7 @@ export class ContentScoringService {
         publicId: true,
         contentType: true,
         title: true,
+        metadata: true,
         currentVersion: { select: { body: true } },
       },
     });
@@ -180,14 +188,15 @@ export class ContentScoringService {
     return item;
   }
 
-  private async loadKnowledgePackContext(workspaceId: string): Promise<KnowledgePackContextForScoring> {
-    const pack = await this.prisma.knowledgePack.findFirst({
-      where: { workspaceId, status: "ACTIVE", deletedAt: null },
-      select: {
-        keywordSets: { select: { keywords: true } },
-        brandGuidelines: { select: { terminology: true } },
-      },
-    });
+  private async loadKnowledgePackContext(workspaceId: string, pinnedPackPublicId?: string): Promise<KnowledgePackContextForScoring> {
+    const select = {
+      keywordSets: { select: { keywords: true } },
+      brandGuidelines: { select: { terminology: true } },
+    } as const;
+    // The pinned version wins when the item has one and it still exists;
+    // otherwise fall back to the workspace's active pack (unchanged).
+    const pinned = pinnedPackPublicId ? await this.prisma.knowledgePack.findFirst({ where: { workspaceId, publicId: pinnedPackPublicId, deletedAt: null }, select }) : null;
+    const pack = pinned ?? (await this.prisma.knowledgePack.findFirst({ where: { workspaceId, status: "ACTIVE", deletedAt: null }, select }));
     if (!pack) return { active: false, keywords: [], brandTerms: [] };
 
     const keywords = new Set<string>();
@@ -212,3 +221,20 @@ export class ContentScoringService {
     return { active: true, keywords: [...keywords], brandTerms: [...brandTerms] };
   }
 }
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Reads (defensively — metadata is untyped JSON) the blog pipeline's own scoring target off a content item. Everything is optional; a non-pipeline item yields an empty target. */
+export function readBlogPipelineScoringTarget(metadata: unknown): { knowledgePackPublicId?: string; primaryKeyword?: string; secondaryKeywords: string[] } {
+  const empty = { secondaryKeywords: [] as string[] };
+  if (!metadata || typeof metadata !== "object") return empty;
+  const pipeline = (metadata as Record<string, unknown>).blogPipeline;
+  if (!pipeline || typeof pipeline !== "object") return empty;
+  const p = pipeline as Record<string, unknown>;
+  const packId = typeof p.knowledgePackVersionId === "string" && UUID_PATTERN.test(p.knowledgePackVersionId) ? p.knowledgePackVersionId : undefined;
+  const brief = p.brief && typeof p.brief === "object" ? ((p.brief as Record<string, unknown>).artifact as Record<string, unknown> | null | undefined) : undefined;
+  const primary = brief && typeof brief.primaryKeyword === "string" && brief.primaryKeyword.trim() ? brief.primaryKeyword.trim() : undefined;
+  const secondary = brief && Array.isArray(brief.secondaryKeywords) ? brief.secondaryKeywords.filter((k): k is string => typeof k === "string" && k.trim().length > 0).map((k) => k.trim()) : [];
+  return { ...(packId ? { knowledgePackPublicId: packId } : {}), ...(primary ? { primaryKeyword: primary } : {}), secondaryKeywords: secondary };
+}
+

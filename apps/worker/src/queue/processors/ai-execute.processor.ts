@@ -6,7 +6,9 @@ import {
   AI_EXECUTE_V1_MANIFEST,
   AgentExecutionResolutionError,
   PermanentProcessorError,
+  hardenAgentContext,
   resolveAgentExecution,
+  withUntrustedContextNotice,
   type AgentContext,
   type AgentDefinition,
   type AgentRegistry,
@@ -217,7 +219,12 @@ export class AiExecuteProcessor {
 
     await this.recordStep(job.id, "provider_execution", "RUNNING");
 
-    const { prompt, systemInstructions } = definition.buildPrompt(inputInstance, aiContext);
+    // Audit remediation: Knowledge Pack content is workspace-authored and
+    // is interpolated into prompts — bound it and mark it as reference
+    // data (see @myev/shared agent-context-hardening).
+    const built = definition.buildPrompt(inputInstance, hardenAgentContext(aiContext));
+    const prompt = built.prompt;
+    const systemInstructions = withUntrustedContextNotice(built.systemInstructions);
     const aiRequest: AIRequest = {
       workspaceId: job.workspaceId,
       agentName: definition.identifier,

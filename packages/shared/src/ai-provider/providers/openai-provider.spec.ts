@@ -88,6 +88,20 @@ describe("OpenAIProvider", () => {
     });
   });
 
+  it("audit remediation: a response cut off at the token limit fails as OUTPUT_TRUNCATED (non-retryable), never parsed or returned as complete", async () => {
+    const create = jest.fn().mockResolvedValue({
+      id: "chatcmpl_trunc",
+      model: "gpt-4o",
+      choices: [{ message: { content: '{"slogan": "Go elec' }, finish_reason: "length" }],
+      usage: { prompt_tokens: 5, completion_tokens: 512, total_tokens: 517 },
+    });
+    const provider = new OpenAIProvider(mockClient(create), config());
+
+    for (const req of [request({ outputFormat: "json", structuredOutputSchema: SloganDto }), request()]) {
+      await expect(provider.execute(req)).rejects.toMatchObject({ code: AIProviderErrorCode.OUTPUT_TRUNCATED, retryable: false });
+    }
+  });
+
   it("normalizes a 401 SDK error into AUTH_CONFIG, never rethrowing the raw SDK error", async () => {
     const create = jest.fn().mockRejectedValue(new FakeAPIError(401, "AuthenticationError", "Incorrect API key provided: sk-abc123XYZ"));
     const provider = new OpenAIProvider(mockClient(create), config());

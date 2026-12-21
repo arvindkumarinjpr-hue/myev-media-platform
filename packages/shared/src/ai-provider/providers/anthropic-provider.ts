@@ -1,5 +1,5 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import { AIProviderError, AIProviderErrorCode } from "../ai-provider-error";
+import { AIProviderError, AIProviderErrorCode, assertOutputNotTruncated } from "../ai-provider-error";
 import type { AIModelCapability, AIProvider } from "../ai-provider.interface";
 import type { AIRequest } from "../ai-request";
 import type { AIResponse } from "../ai-response";
@@ -53,6 +53,8 @@ export class AnthropicProvider implements AIProvider {
 
     const textBlock = message.content.find((block): block is Anthropic.TextBlock => block.type === "text");
     const rawText = textBlock?.text ?? "";
+    const finishReason = mapFinishReason(message.stop_reason);
+    assertOutputNotTruncated(finishReason, this.id, settings.maxTokens);
     const output = request.outputFormat === "json" && request.structuredOutputSchema ? ((await parseStructuredOutput(rawText, request.structuredOutputSchema, this.id)) as Record<string, unknown>) : rawText;
 
     return {
@@ -66,7 +68,7 @@ export class AnthropicProvider implements AIProvider {
         tokensTotal: message.usage.input_tokens + message.usage.output_tokens,
       },
       executionTimeMs: Date.now() - startedAt,
-      finishReason: mapFinishReason(message.stop_reason),
+      finishReason,
       correlationId: request.correlationId,
     };
   }
