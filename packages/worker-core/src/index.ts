@@ -17,6 +17,7 @@ export * from "./bullmq/bullmq-worker.manager";
 export * from "./bullmq/bullmq.module";
 export * from "./reconciliation/background-job-reconciliation.manager";
 export * from "./reconciliation/background-job-reconciliation.module";
+export * from "./reconciliation/domain-job-orphan.sweeper";
 
 export * from "./media/media-storage.service";
 export * from "./media/media-asset-writer.service";

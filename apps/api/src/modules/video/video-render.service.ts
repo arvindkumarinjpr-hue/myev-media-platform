@@ -10,6 +10,7 @@ import { VIDEO_ERRORS } from "./video.errors";
 import { currentSceneIds, scriptVersionHash, sceneAssetFingerprint } from "./video-media-hash";
 import { readPipelineState, writePipelineState } from "./video-pipeline-state";
 import type { VideoPipelineState } from "./video-pipeline.types";
+import { PENDING_MARKER_ABANDONED_REASON, isPendingMarker, isStalePendingMarker, newPendingMarker } from "./video-pending-marker";
 
 export interface VideoRenderActor {
   userPublicId: string;
@@ -108,6 +109,11 @@ export class VideoRenderService {
       await this.reconcileWithin(tx, item, state);
 
       // Concurrency guard — one live render at a time.
+      if (isPendingMarker(state.render.renderJobPublicId)) {
+        // A fresh claim whose submit is still in flight (a stale one was
+        // already released by reconcileWithin above).
+        throw new ConflictException({ code: VIDEO_ERRORS.VIDEO_RENDER_ALREADY_RUNNING, message: "A render is already in progress for this video." });
+      }
       if (state.render.renderJobPublicId) {
         const current = await tx.videoRenderJob.findFirst({ where: { workspaceId, publicId: state.render.renderJobPublicId }, select: { status: true } });
         if (current && LIVE_RENDER_STATUSES.includes(current.status)) {
@@ -138,7 +144,7 @@ export class VideoRenderService {
         ...state.render,
         status: "RUNNING",
         attempt: state.render.attempt + 1,
-        renderJobPublicId: "pending",
+        renderJobPublicId: newPendingMarker(),
         renderedVideoPublicId: null,
         renderedVideoAssetGroupId: null,
         exportProfileId: result.exportProfileId,
@@ -217,7 +223,13 @@ export class VideoRenderService {
 
   private async reconcileWithin(db: Prisma.TransactionClient | PrismaService, _item: { id: string }, state: VideoPipelineState): Promise<void> {
     const r = state.render;
-    if (!r.renderJobPublicId || r.renderJobPublicId === "pending") {
+    if (isStalePendingMarker(r.renderJobPublicId)) {
+      // Abandoned claim (see video-pending-marker.ts): the submit never
+      // linked a real render job, so release the stage for a new attempt.
+      state.render = { ...r, renderJobPublicId: null, status: "FAILED", failureReason: PENDING_MARKER_ABANDONED_REASON };
+      return;
+    }
+    if (!r.renderJobPublicId || isPendingMarker(r.renderJobPublicId)) {
       // Nothing submitted yet (or mid two-phase submit) — leave the stage
       // status as the claim step set it.
       return;

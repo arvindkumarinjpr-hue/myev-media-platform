@@ -321,7 +321,7 @@ export class SocialGenerationService {
     // decision independently traceable to the pinned source every time.
     const proposedMediaAssetId = await this.proposeSourceMedia(workspace.id, { id: socialPost.sourceContentItemId, contentType: source.contentType }, socialPost.platform);
 
-    const updated = await this.contentItems.createVersion(workspace, actor, itemPublicId, { body }, ctx);
+    const updated = await this.contentItems.createVersion(workspace, actor, itemPublicId, { body }, ctx, { viaPipeline: true });
 
     if (proposedMediaAssetId) {
       await this.prisma.socialVersionMedia.create({

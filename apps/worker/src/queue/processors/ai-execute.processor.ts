@@ -151,8 +151,25 @@ export class AiExecuteProcessor {
       data: { status: "RUNNING", startedAt: job.startedAt ?? new Date(), backgroundJobId: context.jobId },
     });
     if (claimed.count === 0) {
-      this.logger.info({ aiJobId: job.publicId, backgroundJobId: context.jobId }, "ai.execute.v1: AiJob already claimed by a concurrent attempt — skipping");
-      return { aiJobPublicId: job.publicId };
+      // Audit remediation: the row is no longer QUEUED. If it is RUNNING
+      // under THIS SAME BackgroundJob, this delivery is a retry of an
+      // earlier attempt that never reached a terminal write (worker crash
+      // recovered by the reconciler, or the engine-side timeout) — the
+      // BackgroundJob engine only re-delivers once it considers that
+      // attempt over. Returning success here (the old behaviour) reported
+      // the BackgroundJob COMPLETED while the AiJob stayed RUNNING
+      // forever. Re-claim it instead and execute again. A RUNNING row
+      // owned by a DIFFERENT BackgroundJob, or an already-terminal row,
+      // is still a genuine "someone else has it" no-op.
+      const reclaimed = await this.prisma.aiJob.updateMany({
+        where: { id: job.id, status: "RUNNING", backgroundJobId: context.jobId },
+        data: { startedAt: new Date() },
+      });
+      if (reclaimed.count === 0) {
+        this.logger.info({ aiJobId: job.publicId, backgroundJobId: context.jobId }, "ai.execute.v1: AiJob already claimed by a concurrent attempt — skipping");
+        return { aiJobPublicId: job.publicId };
+      }
+      this.logger.warn({ aiJobId: job.publicId, backgroundJobId: context.jobId }, "ai.execute.v1: re-claiming an AiJob left RUNNING by an interrupted earlier attempt");
     }
 
     await this.recordStep(job.id, "knowledge_pack_resolution", "RUNNING");

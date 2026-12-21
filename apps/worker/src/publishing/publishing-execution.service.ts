@@ -116,6 +116,16 @@ export type PublishingExecutionOutcome =
  * `assertPublicationTargetTransition` guard — no hidden backdoor status
  * write exists anywhere in this class.
  */
+/**
+ * How long a PUBLISHING target may show no PublishAttempt activity before
+ * its execution is considered dead. `publishing.execute.v1`'s own manifest
+ * timeout is 120s (packages/shared/src/queue/jobs/publishing-execute.ts);
+ * one extra minute of margin keeps a slow-but-alive attempt from being
+ * declared interrupted.
+ */
+export const PUBLISHING_EXECUTION_STALE_AFTER_MS = 180_000;
+export const PUBLISHING_EXECUTION_INTERRUPTED = "PUBLISHING_EXECUTION_INTERRUPTED";
+
 @Injectable()
 export class PublishingExecutionService {
   constructor(
@@ -149,6 +159,33 @@ export class PublishingExecutionService {
     let currentStatus: PublicationTargetStatus = target.status;
     let retryCount = target.retryCount;
 
+    // Audit remediation (stuck-PUBLISHING recovery). A target that is
+    // ALREADY PUBLISHING when this handler starts means an earlier
+    // execution of it never reached a terminal write: the worker crashed
+    // or was redeployed mid-publish, or the engine-side timeout fired and
+    // BullMQ is now redelivering. PUBLISHING -> PUBLISHING is not a legal
+    // transition, so this used to dead-letter the job and leave the
+    // target PUBLISHING forever (no cancel, no retry, and the live-target
+    // unique index blocking a fresh publication).
+    //  - Still fresh (some PublishAttempt row — including a provider
+    //    checkpoint — newer than the staleness window): another execution
+    //    may genuinely still be running. Touch nothing; ask the queue to
+    //    retry later.
+    //  - Stale: the earlier execution is dead. Record PUBLISHING ->
+    //    FAILED (guarded, so only one racer wins) and fall through to the
+    //    normal FAILED -> QUEUED -> PUBLISHING retry path below. Providers
+    //    already reconcile via operationToken/checkpoints before posting.
+    if (currentStatus === "PUBLISHING") {
+      const recovered = await this.recoverInterruptedExecution(target.id, new Date());
+      if (recovered === "in_progress") {
+        return { kind: "retryable", errorCode: "PUBLISHING_EXECUTION_IN_PROGRESS", message: "Another execution of this publication target is still in progress." };
+      }
+      if (recovered === "lost_race") {
+        return { kind: "permanent", errorCode: "PUBLISHING_TARGET_CONCURRENT_EXECUTION", message: "Another execution already took over this publication target." };
+      }
+      currentStatus = "FAILED";
+    }
+
     // BullMqWorkerManager's own automatic retry re-invokes this exact
     // handler for the SAME BullMQ job at a later time — it never
     // performs any PublicationTarget-specific transition itself (that's
@@ -168,10 +205,15 @@ export class PublishingExecutionService {
         }
         throw err;
       }
-      await this.prisma.$transaction(async (tx) => {
-        await tx.publicationTarget.update({ where: { id: target.id }, data: { status: "QUEUED", retryCount: { increment: 1 } } });
+      const prepared = await this.prisma.$transaction(async (tx) => {
+        const claimed = await tx.publicationTarget.updateMany({ where: { id: target.id, status: "FAILED" }, data: { status: "QUEUED", retryCount: { increment: 1 } } });
+        if (claimed.count !== 1) return false;
         await tx.publishAttempt.create({ data: { publicationTargetId: target.id, fromStatus: "FAILED", toStatus: "QUEUED", detail: { reason: "automatic_retry_preparation" } } });
+        return true;
       });
+      if (!prepared) {
+        return { kind: "permanent", errorCode: "PUBLISHING_TARGET_CONCURRENT_EXECUTION", message: "Another execution already took over this publication target." };
+      }
       currentStatus = "QUEUED";
       retryCount += 1;
     }
@@ -189,7 +231,13 @@ export class PublishingExecutionService {
       throw err;
     }
 
-    await this.recordTransition(target.id, currentStatus, "PUBLISHING", { reason: "execution_started" });
+    // Guarded claim: two concurrently delivered jobs for the same target
+    // (e.g. two overlapping manual retries) must not both reach the
+    // provider — only the one whose conditional update matches proceeds.
+    const claimed = await this.recordTransition(target.id, currentStatus, "PUBLISHING", { reason: "execution_started" });
+    if (!claimed) {
+      return { kind: "permanent", errorCode: "PUBLISHING_TARGET_CONCURRENT_EXECUTION", message: "Another execution already took over this publication target." };
+    }
 
     const contentItem = await this.prisma.contentItem.findFirst({ where: { id: target.contentItemId, workspaceId }, select: { publicId: true, contentType: true, currentVersionId: true } });
     const channelAccount = await this.prisma.publishingChannelAccount.findFirst({ where: { id: target.channelAccountId, workspaceId }, select: { publicId: true } });
@@ -284,12 +332,16 @@ export class PublishingExecutionService {
     // (YouTube's resumable upload; an OAuth refresh) uses to report
     // state back for persistence, entirely through this process's own
     // existing Prisma/crypto boundaries — the provider itself never
-    // touches either. mediaReader is only ever constructed for VIDEO;
-    // WordPress (BLOG) never reads it.
+    // touches either. mediaReader is constructed whenever there is media
+    // to read: always for VIDEO, and for any other type (a SOCIAL_POST
+    // with an attached image/reel — audit remediation: this used to be
+    // VIDEO-only, so every Instagram social post failed with
+    // *_MEDIA_READER_MISSING) once readiness resolved an artifact.
+    // WordPress (BLOG, no artifact) never reads it.
     const callbacks: PublishingExecutionCallbacks = {
       saveCheckpoint: (detail) => this.saveCheckpoint(target.id, providerContext.channelType, detail),
       onCredentialRefreshed: (newCredential, tokenExpiresAt) => this.resolver.persistRefreshedCredential(workspaceId, channelAccount.publicId, newCredential, tokenExpiresAt),
-      mediaReader: contentItem.contentType === "VIDEO" ? this.mediaReaderService.createReader(workspaceId) : undefined,
+      mediaReader: contentItem.contentType === "VIDEO" || publishInput.artifact !== undefined ? this.mediaReaderService.createReader(workspaceId) : undefined,
     };
 
     try {
@@ -443,10 +495,39 @@ export class PublishingExecutionService {
     return { kind: classification, errorCode, message };
   }
 
-  private async recordTransition(targetId: string, fromStatus: PublicationTargetStatus, toStatus: "PUBLISHING", detail: Record<string, unknown>): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
-      await tx.publicationTarget.update({ where: { id: targetId }, data: { status: toStatus } });
+  /** Returns false (writing nothing) when the target was no longer in `fromStatus` — i.e. another execution won the claim. */
+  private async recordTransition(targetId: string, fromStatus: PublicationTargetStatus, toStatus: "PUBLISHING", detail: Record<string, unknown>): Promise<boolean> {
+    return this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.publicationTarget.updateMany({ where: { id: targetId, status: fromStatus }, data: { status: toStatus } });
+      if (claimed.count !== 1) return false;
       await tx.publishAttempt.create({ data: { publicationTargetId: targetId, fromStatus, toStatus, detail: detail as Prisma.InputJsonValue } });
+      return true;
     });
+  }
+
+  /**
+   * Audit remediation — shared by `execute()`'s re-entry path and
+   * PublishingStaleTargetSweeper. Decides whether a PUBLISHING target's
+   * earlier execution is dead (no PublishAttempt activity — transitions
+   * or provider checkpoints — inside the staleness window) and, if so,
+   * moves it PUBLISHING -> FAILED with a curated, retryable error.
+   */
+  async recoverInterruptedExecution(targetId: string, now: Date): Promise<"recovered" | "in_progress" | "lost_race"> {
+    const cutoff = new Date(now.getTime() - PUBLISHING_EXECUTION_STALE_AFTER_MS);
+    const lastActivity = await this.prisma.publishAttempt.findFirst({ where: { publicationTargetId: targetId }, orderBy: { occurredAt: "desc" }, select: { occurredAt: true } });
+    if (lastActivity && lastActivity.occurredAt > cutoff) return "in_progress";
+
+    const recovered = await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.publicationTarget.updateMany({
+        where: { id: targetId, status: "PUBLISHING" },
+        data: { status: "FAILED", lastErrorCode: PUBLISHING_EXECUTION_INTERRUPTED, lastErrorMessageSafe: "The previous publishing attempt was interrupted before it finished. It is safe to retry." },
+      });
+      if (claimed.count !== 1) return false;
+      await tx.publishAttempt.create({
+        data: { publicationTargetId: targetId, fromStatus: "PUBLISHING", toStatus: "FAILED", detail: { errorCode: PUBLISHING_EXECUTION_INTERRUPTED, classification: "retryable" } as Prisma.InputJsonValue },
+      });
+      return true;
+    });
+    return recovered ? "recovered" : "lost_race";
   }
 }
