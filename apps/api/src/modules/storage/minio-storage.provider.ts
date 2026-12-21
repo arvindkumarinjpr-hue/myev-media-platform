@@ -123,16 +123,26 @@ export class MinioStorageProvider implements StorageProvider, OnModuleInit {
    *
    * The API and the workers are deployed with different bucket names, and
    * every MediaAsset row records the bucket it was actually written to.
-   * Reading/presigning/deleting always against this process's own bucket
-   * meant a worker-produced asset (a rendered video, a generated image)
-   * could not be downloaded through the API. Operations on an existing
-   * object now follow the asset's recorded bucket; objects with no
-   * MediaAsset row, and all NEW uploads, use the configured bucket.
+   * Always using this process's own bucket meant a worker-produced asset
+   * (a rendered video, a generated image) could not be downloaded through
+   * the API.
+   *
+   * The configured bucket is checked first (one HEAD) and used whenever
+   * the object is there — the pre-existing behaviour. Only when it is not
+   * is the asset's recorded bucket used instead. New uploads always go to
+   * the configured bucket.
    */
   private async resolveObjectBucket(key: string): Promise<string> {
     const cached = this.foreignBucketByKey.get(key);
     if (cached) return cached;
     if (!this.prisma) return this.bucket;
+    try {
+      await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));
+      return this.bucket;
+    } catch (error) {
+      const e = error as { name?: string; $metadata?: { httpStatusCode?: number } };
+      if (!(e?.name === "NotFound" || e?.name === "NoSuchKey" || e?.$metadata?.httpStatusCode === 404)) return this.bucket;
+    }
     try {
       const asset = await this.prisma.mediaAsset.findUnique({ where: { objectKey: key }, select: { bucket: true } });
       if (asset?.bucket && asset.bucket !== this.bucket) {
