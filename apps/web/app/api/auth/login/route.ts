@@ -7,6 +7,7 @@ import {
   REFRESH_TOKEN_COOKIE,
   REFRESH_TOKEN_COOKIE_MAX_AGE_SECONDS,
 } from "../../../../lib/auth-cookies";
+import { clientIpHeaders } from "../../../../lib/client-ip";
 
 /** Extracts just a named cookie's value out of a raw Set-Cookie header string — the backend's own cookie attributes (path, sameSite) are backend-specific and never reused verbatim here. */
 function extractCookieValue(setCookieHeader: string, name: string): string | null {
@@ -22,7 +23,7 @@ export async function POST(request: Request): Promise<Response> {
 
   const backendRes = await fetch(`${backendUrl()}/api/v1/auth/login`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...clientIpHeaders(request.headers) },
     body: JSON.stringify({ email: body.email, password: body.password }),
   });
   const payload = await backendRes.json().catch(() => ({}));

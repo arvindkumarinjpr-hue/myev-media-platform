@@ -231,6 +231,38 @@ describe("Workspace membership & invitations (e2e)", () => {
 
     const removed = await ctx.prisma.workspaceMember.findUniqueOrThrow({ where: { id: memberRow.id } });
     expect(removed.status).toBe("REMOVED");
+
+    // Audit remediation: a REMOVED member can no longer be re-activated by PATCH.
+    const reactivateRemoved = await request(ctx.app.getHttpServer())
+      .patch(`/api/v1/workspaces/${ws.publicId}/members/${memberRow.publicId}`)
+      .set("Authorization", `Bearer ${owner.accessToken}`)
+      .set("X-Workspace-Id", ws.publicId)
+      .send({ status: "ACTIVE" });
+    expect(reactivateRemoved.status).toBe(409);
+    expect(reactivateRemoved.body.code).toBe("MEMBER_STATUS_NOT_CHANGEABLE");
+    expect((await ctx.prisma.workspaceMember.findUniqueOrThrow({ where: { id: memberRow.id } })).status).toBe("REMOVED");
+  });
+
+  it("audit remediation: re-activating a SUSPENDED member is audited as ACTIVATED, not SUSPENDED", async () => {
+    const owner = await loginAsPlatformOwner(ctx);
+    const ws = await createWorkspaceAsOwner(ctx, owner.accessToken);
+    const member = await createActiveUserAndLogin(ctx, "reactivate-target");
+    const workspaceId = (await ctx.prisma.workspace.findFirstOrThrow({ where: { publicId: ws.publicId } })).id;
+    const memberRow = await ctx.prisma.workspaceMember.create({
+      data: { workspaceId, userId: member.userId, roleId: (await ctx.prisma.role.findUniqueOrThrow({ where: { name: "Content Writer" } })).id, status: "SUSPENDED", joinedAt: new Date() },
+    });
+
+    await request(ctx.app.getHttpServer())
+      .patch(`/api/v1/workspaces/${ws.publicId}/members/${memberRow.publicId}`)
+      .set("Authorization", `Bearer ${owner.accessToken}`)
+      .set("X-Workspace-Id", ws.publicId)
+      .send({ status: "ACTIVE" })
+      .expect(200);
+
+    expect((await ctx.prisma.workspaceMember.findUniqueOrThrow({ where: { id: memberRow.id } })).status).toBe("ACTIVE");
+    const actions = (await ctx.prisma.auditLog.findMany({ where: { workspaceId, entityId: memberRow.publicId }, select: { action: true } })).map((a) => a.action);
+    expect(actions).toContain("WORKSPACE_MEMBER_ACTIVATED");
+    expect(actions).not.toContain("WORKSPACE_MEMBER_SUSPENDED");
   });
 
   it("member-list visibility includes every status and is workspace-isolated", async () => {

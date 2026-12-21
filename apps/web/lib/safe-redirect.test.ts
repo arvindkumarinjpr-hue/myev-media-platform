@@ -26,4 +26,16 @@ describe("safeNextPath", () => {
   it("honors a custom fallback", () => {
     expect(safeNextPath(null, "/login")).toBe("/login");
   });
+
+  it.each(["/\\evil.example", "/\\/evil.example", "/ok\tpath", "/ok\npath", "\\\\evil.example", "/%5Cevil.example/../..//evil.example"])("audit remediation: rejects or neutralises %j", (value) => {
+    const result = safeNextPath(value);
+    expect(result.startsWith("/")).toBe(true);
+    expect(result.startsWith("//")).toBe(false);
+    expect(result).not.toContain("\\");
+    expect(new URL(result, "https://app.example").origin).toBe("https://app.example");
+  });
+
+  it("keeps the query string and hash of a legitimate path", () => {
+    expect(safeNextPath("/workspaces/abc/blog?tab=seo#qa")).toBe("/workspaces/abc/blog?tab=seo#qa");
+  });
 });

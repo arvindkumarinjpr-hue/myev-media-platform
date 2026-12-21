@@ -41,6 +41,20 @@ export class PublishingDispatchService {
     const target = await this.prisma.publicationTarget.findFirst({ where: { workspaceId, publicId: targetPublicId } });
     if (!target) return { dispatched: false };
 
+    // Audit remediation: a publication's schedule is ONE-OFF, but its
+    // cron expression (minute hour day month *) has no year, so the
+    // ScheduledJob row would otherwise fire again on the same date every
+    // following year — re-queueing a FAILED target, or burning a tick on
+    // a finished one. PublishingPersistenceService's own doc comment
+    // always claimed this handler disables the row; it never did. Disable
+    // it here, on every invocation (first dispatch, replay, or a
+    // terminal/cancelled target alike) — this handler running at all
+    // means the one occurrence has fired.
+    await this.prisma.scheduledJob.updateMany({
+      where: { workspaceId, jobType: "publishing.dispatch.v1", enabled: true, payloadMetadata: { path: ["publicationTargetPublicId"], equals: target.publicId } },
+      data: { enabled: false },
+    });
+
     // Illegal/terminal source status (already dispatched, cancelled,
     // etc.) is a safe no-op, never an error — a redelivered or
     // duplicate-tick-originated dispatch job for an already-QUEUED
@@ -62,7 +76,8 @@ export class PublishingDispatchService {
     let replay = false;
     try {
       jobRow = await this.prisma.$transaction(async (tx) => {
-        await tx.publicationTarget.update({ where: { id: target.id }, data: { status: "QUEUED" } });
+        const claimed = await tx.publicationTarget.updateMany({ where: { id: target.id, status: target.status }, data: { status: "QUEUED" } });
+        if (claimed.count !== 1) return null;
         await tx.publishAttempt.create({
           data: { publicationTargetId: target.id, fromStatus: target.status, toStatus: "QUEUED", detail: { trigger: "scheduled_dispatch" } as Prisma.InputJsonValue },
         });

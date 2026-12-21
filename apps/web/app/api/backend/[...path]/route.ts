@@ -8,6 +8,10 @@ import {
   REFRESH_TOKEN_COOKIE,
   REFRESH_TOKEN_COOKIE_MAX_AGE_SECONDS,
 } from "../../../../lib/auth-cookies";
+import { clientIpHeaders } from "../../../../lib/client-ip";
+import { refreshSession } from "../../../../lib/session-refresh";
+
+const SAFE_PATH_SEGMENT = /^[A-Za-z0-9._~-]{1,128}$/;
 
 /**
  * The one place the browser's own requests ever leave this app's origin.
@@ -28,11 +32,16 @@ async function handle(request: NextRequest, path: string[]): Promise<Response> {
   // otherwise be used to walk the forwarded path outside `/api/v1/*`;
   // an empty segment can only arise from a malformed/double-slashed URL).
   // No legitimate backend route ever needs either.
-  if (path.length === 0 || path.some((segment) => segment === ".." || segment === "")) {
+  // Audit remediation: an allow-list, not just a "no `..`" check. A
+  // decoded segment containing "/", "\\", "?", "#", "%", "." alone, or any
+  // character outside the unreserved set could otherwise re-shape the
+  // forwarded URL (e.g. an encoded slash walking it outside the intended
+  // route). Every real backend route segment is a word or a UUID.
+  if (path.length === 0 || path.some((segment) => !SAFE_PATH_SEGMENT.test(segment) || segment === "." || segment === "..")) {
     return NextResponse.json({ code: "INVALID_PROXY_PATH", message: "Invalid request path." }, { status: 400 });
   }
 
-  const targetPath = path.join("/");
+  const targetPath = path.map(encodeURIComponent).join("/");
   const search = request.nextUrl.search;
   const workspaceId = path[0] === "workspaces" ? path[1] : undefined;
   const method = request.method;
@@ -45,6 +54,7 @@ async function handle(request: NextRequest, path: string[]): Promise<Response> {
         Authorization: `Bearer ${token}`,
         ...(workspaceId ? { "X-Workspace-Id": workspaceId } : {}),
         ...(body ? { "Content-Type": "application/json" } : {}),
+        ...clientIpHeaders(request.headers),
       },
       body,
     });
@@ -62,7 +72,7 @@ async function handle(request: NextRequest, path: string[]): Promise<Response> {
   let backendRes = accessToken ? await doFetch(accessToken) : null;
 
   if (!backendRes || backendRes.status === 401) {
-    const refreshed = await tryRefresh(cookieStore.get(REFRESH_TOKEN_COOKIE)?.value);
+    const refreshed = await refreshSession(cookieStore.get(REFRESH_TOKEN_COOKIE)?.value);
     if (refreshed) {
       backendRes = await doFetch(refreshed.accessToken);
       const payload = await backendRes.text();
@@ -82,28 +92,17 @@ async function handle(request: NextRequest, path: string[]): Promise<Response> {
   return new NextResponse(payload, { status: backendRes.status, headers: { "Content-Type": "application/json" } });
 }
 
-async function tryRefresh(refreshTokenValue: string | undefined): Promise<{ accessToken: string; refreshTokenValue: string | null } | null> {
-  if (!refreshTokenValue) return null;
-  const res = await fetch(`${backendUrl()}/api/v1/auth/refresh`, {
-    method: "POST",
-    headers: { Cookie: `${REFRESH_TOKEN_COOKIE}=${refreshTokenValue}` },
-  });
-  if (!res.ok) return null;
-  const payload = await res.json().catch(() => null);
-  if (!payload?.data?.access_token) return null;
-
-  const setCookieValues = res.headers.getSetCookie?.() ?? [];
-  const nextRefreshCookie = setCookieValues.find((value) => value.startsWith(`${REFRESH_TOKEN_COOKIE}=`));
-  const match = nextRefreshCookie?.match(new RegExp(`${REFRESH_TOKEN_COOKIE}=([^;]+)`));
-  return { accessToken: payload.data.access_token as string, refreshTokenValue: match ? match[1] : null };
-}
-
 type RouteParams = { params: Promise<{ path: string[] }> };
 
 export async function GET(request: NextRequest, { params }: RouteParams): Promise<Response> {
   return handle(request, (await params).path);
 }
 export async function POST(request: NextRequest, { params }: RouteParams): Promise<Response> {
+  return handle(request, (await params).path);
+}
+// Audit remediation: PUT was never exported, so every PUT from the browser
+// (e.g. rotating a WordPress channel credential) died here with a 405.
+export async function PUT(request: NextRequest, { params }: RouteParams): Promise<Response> {
   return handle(request, (await params).path);
 }
 export async function PATCH(request: NextRequest, { params }: RouteParams): Promise<Response> {

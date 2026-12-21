@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { backendUrl } from "../../../../lib/config";
+import { clientIpHeaders } from "../../../../lib/client-ip";
 
 /**
  * Unauthenticated pass-through — no cookies to read or set. The backend
@@ -15,7 +16,7 @@ export async function POST(request: Request): Promise<Response> {
 
   const backendRes = await fetch(`${backendUrl()}/api/v1/auth/forgot-password`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...clientIpHeaders(request.headers) },
     body: JSON.stringify({ email: body.email }),
   });
   const payload = await backendRes.json().catch(() => ({}));

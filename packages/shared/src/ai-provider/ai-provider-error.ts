@@ -19,6 +19,14 @@ export enum AIProviderErrorCode {
   TRANSIENT_NETWORK = "TRANSIENT_NETWORK",
   CONTENT_SAFETY_REJECTED = "CONTENT_SAFETY_REJECTED",
   MALFORMED_STRUCTURED_OUTPUT = "MALFORMED_STRUCTURED_OUTPUT",
+  /**
+   * Audit remediation — the model stopped because it hit the output token
+   * limit (finishReason "length"), so the response is incomplete. Never
+   * retryable as-is (the same request truncates again); reported as its
+   * own code so it is not mistaken for a malformed-JSON provider bug or,
+   * worse, stored as a "completed" half-article.
+   */
+  OUTPUT_TRUNCATED = "OUTPUT_TRUNCATED",
   UNKNOWN = "UNKNOWN",
 }
 
@@ -53,4 +61,20 @@ export class AIProviderError extends Error {
   get retryable(): boolean {
     return RETRYABLE_CODES.has(this.code);
   }
+}
+
+/**
+ * Audit remediation — every provider adapter calls this with its own
+ * mapped finish reason BEFORE parsing/returning output. A response cut
+ * off at the token limit must fail loudly rather than be parsed (which
+ * surfaced as a confusing MALFORMED_STRUCTURED_OUTPUT) or returned as if
+ * complete.
+ */
+export function assertOutputNotTruncated(finishReason: string, provider: string, maxTokens: number): void {
+  if (finishReason !== "length") return;
+  throw new AIProviderError(
+    AIProviderErrorCode.OUTPUT_TRUNCATED,
+    `The model's response was cut off at the output limit (${maxTokens} tokens) before it finished. Shorten the request or raise this agent's output limit.`,
+    provider,
+  );
 }

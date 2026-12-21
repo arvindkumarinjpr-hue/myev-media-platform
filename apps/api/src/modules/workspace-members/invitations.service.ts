@@ -313,6 +313,14 @@ export class InvitationsService {
         return { requiresActivation: false as const };
       }
 
+      // Audit remediation: a DISABLED account must never be brought back by
+      // an invitation. It used to fall through to "reuse this user", be
+      // handed an activation token, and come back ACTIVE on activation —
+      // an administrator's disable undone by anyone able to invite.
+      if (currentUserForEmail?.status === "DISABLED") {
+        throw new ForbiddenException({ code: "INVITATION_ACCOUNT_DISABLED", message: "This invitation cannot be accepted. Contact your workspace administrator." });
+      }
+
       // Step 4: create/reuse user. A user for this email may already exist
       // as PENDING_ACTIVATION — invited to a *different* workspace first,
       // still mid-onboarding. Reuse that same account rather than

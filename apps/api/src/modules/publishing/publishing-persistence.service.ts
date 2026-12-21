@@ -1,5 +1,5 @@
 import { randomUUID } from "crypto";
-import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import { assertContentPublishEligible, assertPublicationTargetTransition, computeNextOccurrence } from "@myev/shared";
 import { Prisma, type Publication, type PublicationTarget, type PublicationTargetStatus } from "../../../generated/prisma";
 import { PrismaService } from "../../prisma/prisma.service";
@@ -26,12 +26,35 @@ function isLiveTargetConflict(error: unknown): boolean {
  * day/month naturally fires once at exactly that instant and would only
  * recur on the same date/time next year — PublishingDispatchService (the
  * apps/worker `publishing.dispatch.v1` handler) disables the row
- * immediately after its first successful dispatch, so "next year" never
- * actually happens in practice. Always UTC — Publishing never exposes a
+ * as soon as that handler runs, so "next year" never actually happens
+ * (see resolveOneOffScheduleOrThrow for the matching input validation). Always UTC — Publishing never exposes a
  * per-schedule timezone choice in this phase.
  */
 function toOneOffUtcCronExpression(date: Date): string {
   return `${date.getUTCMinutes()} ${date.getUTCHours()} ${date.getUTCDate()} ${date.getUTCMonth() + 1} *`;
+}
+
+/**
+ * Audit remediation — the cron expression above carries no year and no
+ * seconds, so it only means "this instant" when the very next occurrence
+ * of that minute/hour/day/month IS the requested one. A `scheduledFor` in
+ * the past, inside the current (already-started) minute, or more than a
+ * year ahead would otherwise silently fire on the wrong date (next year,
+ * or a year early). Returns the validated first-run instant, or throws
+ * 400 PUBLISHING_SCHEDULE_INVALID before anything is persisted.
+ */
+function resolveOneOffScheduleOrThrow(scheduledFor: Date, now: Date): { cronExpression: string; nextRunAt: Date } {
+  const invalid = () =>
+    new BadRequestException({
+      code: PUBLISHING_ERRORS.PUBLISHING_SCHEDULE_INVALID,
+      message: "scheduledFor must be a valid time at least one minute in the future and less than one year ahead.",
+    });
+  if (Number.isNaN(scheduledFor.getTime())) throw invalid();
+  const cronExpression = toOneOffUtcCronExpression(scheduledFor);
+  const nextRunAt = computeNextOccurrence(cronExpression, "UTC", now);
+  const requestedMinute = Math.floor(scheduledFor.getTime() / 60_000) * 60_000;
+  if (nextRunAt.getTime() !== requestedMinute) throw invalid();
+  return { cronExpression, nextRunAt };
 }
 
 interface CreatePublicationInput {
@@ -70,6 +93,7 @@ export class PublishingPersistenceService {
   ) {}
 
   async createPublication(workspaceId: string, actorUserId: string, input: CreatePublicationInput, context: RequestContext = {}): Promise<{ publication: Publication; targets: PublicationTarget[] }> {
+    const schedule = input.scheduledFor ? resolveOneOffScheduleOrThrow(input.scheduledFor, new Date()) : null;
     return this.prisma.$transaction(async (tx) => {
       const contentItem = await tx.contentItem.findFirst({
         where: { workspaceId, publicId: input.contentItemPublicId },
@@ -141,7 +165,7 @@ export class PublishingPersistenceService {
             },
           });
 
-          if (input.scheduledFor && workspace) {
+          if (input.scheduledFor && workspace && schedule) {
             // PENDING -> SCHEDULED, plus the ScheduledJob that will
             // dispatch it — see toOneOffUtcCronExpression's own doc
             // comment for why a cron model is used for a one-off date.
@@ -150,7 +174,7 @@ export class PublishingPersistenceService {
             } catch (error) {
               translatePublishingDomainError(error);
             }
-            const cronExpression = toOneOffUtcCronExpression(input.scheduledFor);
+            const { cronExpression } = schedule;
             await tx.scheduledJob.create({
               data: {
                 workspaceId,
@@ -158,7 +182,7 @@ export class PublishingPersistenceService {
                 payloadMetadata: { workspacePublicId: workspace.publicId, publicationTargetPublicId: target.publicId },
                 cronExpression,
                 timezone: "UTC",
-                nextRunAt: computeNextOccurrence(cronExpression, "UTC", new Date()),
+                nextRunAt: schedule.nextRunAt,
                 createdById: actorUserId,
               },
             });
