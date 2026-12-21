@@ -83,4 +83,7 @@ COPY --from=deploy /deploy-out/dist ./dist
 COPY --from=deploy /deploy-out/generated ./generated
 ENV NODE_ENV=production
 EXPOSE 4000
+# Audit remediation: do not run as root. Everything above is root-owned and
+# read-only to this user; the API writes nothing to its own filesystem.
+USER node
 CMD ["node", "dist/main.js"]

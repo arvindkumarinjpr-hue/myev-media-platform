@@ -1,8 +1,9 @@
-import { Injectable, Logger, type OnModuleInit } from "@nestjs/common";
+import { Injectable, Optional, Logger, type OnModuleInit } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { CreateBucketCommand, GetObjectCommand, HeadBucketCommand, HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import type { Readable } from "stream";
 import type { WorkerCoreConfig } from "../config/worker-core-config";
+import { PrismaService } from "../prisma/prisma.service";
 
 /** Result of `MediaStorageService.headObject()` — just enough to plan a bounded/ranged read; never exposes the underlying S3 SDK's own response type. */
 export interface MediaObjectHead {
@@ -33,7 +34,13 @@ export class MediaStorageService implements OnModuleInit {
   readonly providerIdentity: string;
   private readonly autoCreateBucket: boolean;
 
-  constructor(config: ConfigService<WorkerCoreConfig, true>) {
+  /** objectKey -> bucket, for objects known to live outside this process's own bucket. Bounded. */
+  private readonly foreignBucketByKey = new Map<string, string>();
+
+  constructor(
+    config: ConfigService<WorkerCoreConfig, true>,
+    @Optional() private readonly prisma?: PrismaService,
+  ) {
     const s = config.get("storage", { infer: true });
     const protocol = s.useSsl ? "https" : "http";
     this.bucket = s.bucket;
@@ -82,13 +89,43 @@ export class MediaStorageService implements OnModuleInit {
     }
   }
 
+  /**
+   * Audit remediation — which bucket to READ an object from.
+   *
+   * Each process is configured with one bucket and used to read every
+   * object from it. But the API and the workers are deployed with
+   * DIFFERENT bucket names, and every MediaAsset row records the bucket
+   * it was actually written to — so an asset uploaded through the API
+   * could never be read by the render/publish workers (a "missing asset"
+   * failure for a file that exists). A read now follows the asset's own
+   * recorded bucket; anything that is not a MediaAsset (or has no row)
+   * still uses this process's configured bucket. Writes are unchanged.
+   */
+  private async resolveReadBucket(key: string): Promise<string> {
+    const cached = this.foreignBucketByKey.get(key);
+    if (cached) return cached;
+    if (!this.prisma) return this.bucket;
+    try {
+      const asset = await this.prisma.mediaAsset.findUnique({ where: { objectKey: key }, select: { bucket: true } });
+      if (asset?.bucket && asset.bucket !== this.bucket) {
+        if (this.foreignBucketByKey.size >= 2_000) this.foreignBucketByKey.clear();
+        this.foreignBucketByKey.set(key, asset.bucket);
+        return asset.bucket;
+      }
+    } catch (err) {
+      this.logger.warn(`Could not resolve the bucket for an object key; using the configured bucket (${(err as Error).message}).`);
+    }
+    return this.bucket;
+  }
+
   async put(key: string, body: Buffer, contentType: string, signal?: AbortSignal): Promise<void> {
     await this.client.send(new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: body, ContentType: contentType }), { abortSignal: signal });
   }
 
   /** Reads a small sidecar artifact (word-timing JSON) — not large media. */
   async getText(key: string, signal?: AbortSignal): Promise<string> {
-    const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }), { abortSignal: signal });
+    const bucket = await this.resolveReadBucket(key);
+    const res = await this.client.send(new GetObjectCommand({ Bucket: bucket, Key: key }), { abortSignal: signal });
     if (!res.Body) throw new Error(`getText: object ${key} has no body`);
     return (await streamToBuffer(res.Body as Readable)).toString("utf8");
   }
@@ -100,7 +137,8 @@ export class MediaStorageService implements OnModuleInit {
    * temp dir. `maxBytes` fails closed on an unexpectedly large object.
    */
   async getBytes(key: string, maxBytes: number, signal?: AbortSignal): Promise<Buffer> {
-    const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }), { abortSignal: signal });
+    const bucket = await this.resolveReadBucket(key);
+    const res = await this.client.send(new GetObjectCommand({ Bucket: bucket, Key: key }), { abortSignal: signal });
     if (!res.Body) throw new Error(`getBytes: object ${key} has no body`);
     const declared = res.ContentLength ?? 0;
     if (declared > maxBytes) throw new Error(`getBytes: object ${key} is ${declared} bytes, over the ${maxBytes} limit`);
@@ -118,7 +156,8 @@ export class MediaStorageService implements OnModuleInit {
    * for every existing (small/bounded) consumer.
    */
   async headObject(key: string, signal?: AbortSignal): Promise<MediaObjectHead> {
-    const res = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }), { abortSignal: signal });
+    const bucket = await this.resolveReadBucket(key);
+    const res = await this.client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }), { abortSignal: signal });
     if (res.ContentLength === undefined) throw new Error(`headObject: object ${key} reported no Content-Length`);
     return { sizeBytes: res.ContentLength, contentType: res.ContentType };
   }
@@ -137,8 +176,9 @@ export class MediaStorageService implements OnModuleInit {
    * never silently accepted as complete).
    */
   async getRange(key: string, start: number, end: number, signal?: AbortSignal): Promise<Buffer> {
+    const bucket = await this.resolveReadBucket(key);
     if (start < 0 || end < start) throw new Error(`getRange: invalid range [${start}, ${end}] for object ${key}`);
-    const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key, Range: `bytes=${start}-${end}` }), { abortSignal: signal });
+    const res = await this.client.send(new GetObjectCommand({ Bucket: bucket, Key: key, Range: `bytes=${start}-${end}` }), { abortSignal: signal });
     if (!res.Body) throw new Error(`getRange: object ${key} has no body`);
     const buf = await streamToBuffer(res.Body as Readable);
     const expectedBytes = end - start + 1;
