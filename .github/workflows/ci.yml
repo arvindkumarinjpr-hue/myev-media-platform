@@ -30,6 +30,12 @@ jobs:
       - name: Install dependencies (frozen lockfile)
         run: pnpm install --frozen-lockfile
 
+      # Audit remediation: known-vulnerable production dependencies fail the
+      # build (high/critical only, dev-only tooling excluded) instead of
+      # being discovered by an occasional manual audit.
+      - name: Dependency audit (production, high+)
+        run: pnpm audit --prod --audit-level high
+
       - name: Lint
         run: pnpm lint
 
@@ -164,7 +170,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     # No `minio` entry here: unlike every other service above, the
-    # minio/minio image has no usable default command (it exits 0
+    # MinIO image has no usable default command (it exits 0
     # immediately printing --help unless given `server /data` explicitly),
     # and GitHub Actions' declarative `services:` block has no field to
     # override a service container's command. MinIO is started as a plain
@@ -248,7 +254,8 @@ jobs:
             -p 9000:9000 \
             -e MINIO_ROOT_USER=myev_minio_admin \
             -e MINIO_ROOT_PASSWORD=myev_minio_dev_password \
-            minio/minio:latest server /data
+            --user 0:0 \
+            cgr.dev/chainguard/minio:latest server /data
           for i in $(seq 1 30); do
             if curl -fs http://localhost:9000/minio/health/live > /dev/null; then
               echo "MinIO is healthy."

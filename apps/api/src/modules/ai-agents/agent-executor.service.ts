@@ -5,7 +5,9 @@ import {
   AgentExecutionErrorCode,
   AgentExecutionResolutionError,
   AgentRegistryValidationError,
+  hardenAgentContext,
   resolveAgentExecution,
+  withUntrustedContextNotice,
   type AgentDefinition,
   type AgentExecutionRequest,
   type AgentExecutionResult,
@@ -188,7 +190,10 @@ export class AgentExecutorService {
     await this.prisma.aiJob.update({ where: { id: job.id }, data: { status: "RUNNING", startedAt: new Date() } });
     await this.recordStep(job.id, "provider_execution", "RUNNING");
 
-    const { prompt, systemInstructions } = definition.buildPrompt(inputInstance, context);
+    // Audit remediation — see @myev/shared agent-context-hardening.
+    const built = definition.buildPrompt(inputInstance, hardenAgentContext(context));
+    const prompt = built.prompt;
+    const systemInstructions = withUntrustedContextNotice(built.systemInstructions);
     const aiRequest: AIRequest = {
       workspaceId: request.workspaceId,
       agentName: definition.identifier,

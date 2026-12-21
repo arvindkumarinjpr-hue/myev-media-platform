@@ -242,6 +242,58 @@ describe("Auth (e2e)", () => {
     });
   });
 
+  describe("audit remediation — session revocation is immediate", () => {
+    const me = (token: string) => request(app.getHttpServer()).get("/api/v1/auth/me").set("Authorization", `Bearer ${token}`);
+
+    it("an access token stops working the moment its session is logged out", async () => {
+      const { email, password } = await createActiveUser("revoke-logout");
+      const login = await request(app.getHttpServer()).post("/api/v1/auth/login").send({ email, password }).expect(200);
+      const accessToken = login.body.data.access_token as string;
+      await me(accessToken).expect(200);
+      await request(app.getHttpServer()).post("/api/v1/auth/logout").set("Authorization", `Bearer ${accessToken}`).expect(200);
+      const after = await me(accessToken).expect(401);
+      expect(after.body.code).toBe("AUTH_TOKEN_INVALID");
+    });
+
+    it("logout after a refresh revokes the whole family — the rotated-in refresh token is dead too", async () => {
+      const { email, password } = await createActiveUser("revoke-family");
+      const login = await request(app.getHttpServer()).post("/api/v1/auth/login").send({ email, password }).expect(200);
+      const firstAccessToken = login.body.data.access_token as string;
+      const refreshed = await request(app.getHttpServer()).post("/api/v1/auth/refresh").set("Cookie", extractRefreshCookie(login)).expect(200);
+      const newCookie = extractRefreshCookie(refreshed);
+      const newAccessToken = refreshed.body.data.access_token as string;
+      // The pre-refresh access token (its session is now ROTATED) is still honoured until logout.
+      await me(firstAccessToken).expect(200);
+
+      // Log out using the OLD access token — this used to revoke only the already-rotated session.
+      await request(app.getHttpServer()).post("/api/v1/auth/logout").set("Authorization", `Bearer ${firstAccessToken}`).expect(200);
+
+      await request(app.getHttpServer()).post("/api/v1/auth/refresh").set("Cookie", newCookie).expect(401);
+      await me(newAccessToken).expect(401);
+      await me(firstAccessToken).expect(401);
+    });
+
+    it("logout works with only the refresh cookie (access token already expired/absent)", async () => {
+      const { email, password } = await createActiveUser("revoke-cookie-only");
+      const login = await request(app.getHttpServer()).post("/api/v1/auth/login").send({ email, password }).expect(200);
+      const cookie = extractRefreshCookie(login);
+      await request(app.getHttpServer()).post("/api/v1/auth/logout").set("Cookie", cookie).expect(200);
+      await request(app.getHttpServer()).post("/api/v1/auth/refresh").set("Cookie", cookie).expect(401);
+      await me(login.body.data.access_token as string).expect(401);
+    });
+
+    it("logout with no credential at all is a harmless no-op", async () => {
+      await request(app.getHttpServer()).post("/api/v1/auth/logout").expect(200);
+    });
+
+    it("a disabled user's still-unexpired access token is rejected", async () => {
+      const { email, password } = await createActiveUser("revoke-disabled");
+      const login = await request(app.getHttpServer()).post("/api/v1/auth/login").send({ email, password }).expect(200);
+      await prisma.user.update({ where: { email }, data: { status: "DISABLED" } });
+      await me(login.body.data.access_token as string).expect(401);
+    });
+  });
+
   describe("GET /api/v1/auth/me", () => {
     it("returns the caller's identity for a valid access token", async () => {
       const { email, password } = await createActiveUser("me");

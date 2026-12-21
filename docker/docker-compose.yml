@@ -51,8 +51,15 @@ services:
     # No `ports:` — not reachable from the host.
 
   minio:
-    image: minio/minio:latest
+    # The official `minio/minio` image was withdrawn from Docker Hub and
+    # Quay (every pull now fails), which broke this stack and CI. This is
+    # Chainguard's build of the same MinIO server: same CLI, same env vars,
+    # same on-disk format. `latest` is the only tag its free tier offers.
+    image: cgr.dev/chainguard/minio:latest
     restart: unless-stopped
+    # That image runs as an unprivileged user by default; root here keeps
+    # an existing root-owned `minio-data` volume readable and writable.
+    user: "0:0"
     command: ["server", "/data"]
     environment:
       MINIO_ROOT_USER: myev_minio_admin
@@ -62,14 +69,20 @@ services:
     networks:
       - myev-internal
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      # No curl in this image: ask the liveness endpoint with bash alone
+      # (HTTP/1.1 with a Host header — MinIO answers 400 to a bare HTTP/1.0).
+      test:
+        - CMD
+        - bash
+        - -c
+        - "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /minio/health/live HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && read -r status <&3 && [[ $$status == *200* ]]"
       interval: 5s
       timeout: 5s
       retries: 10
     # No `ports:` — not reachable from the host, including the MinIO console.
 
   mailpit:
-    image: axllent/mailpit:latest
+    image: axllent/mailpit:v1.30.6
     restart: unless-stopped
     networks:
       - myev-internal
@@ -91,6 +104,10 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: production
+      # LOCAL STACK ONLY: lets a production build boot on the throwaway dev
+      # secrets in this file. Never set this on a real deployment — there the
+      # process must refuse to start without real secrets.
+      ALLOW_INSECURE_DEV_SECRETS: "true"
       PORT: "4000"
       LOG_LEVEL: info
       DATABASE_URL: postgresql://myev:myev_dev_password@postgres:5432/myev_media?schema=public
@@ -100,7 +117,10 @@ services:
       STORAGE_USE_SSL: "false"
       STORAGE_ACCESS_KEY: myev_minio_admin
       STORAGE_SECRET_KEY: myev_minio_dev_password
-      STORAGE_BUCKET: myev-media-dev
+      # One bucket for every service (audit remediation): the API used
+      # `myev-media-dev` while the workers used `myev-media`. Objects already
+      # written keep working — reads follow each asset's recorded bucket.
+      STORAGE_BUCKET: myev-media
       SMTP_HOST: mailpit
       SMTP_PORT: "1025"
       SMTP_FROM_ADDRESS: no-reply@myevmedia.com
@@ -135,7 +155,9 @@ services:
       # Host port intentionally non-default (avoids the 3000/3001 already in
       # use by another local project stack). Not the port CloudPanel will use
       # in production — that awaits the VPS port audit per the approved plan.
-      - "3200:4000"
+      # Loopback only (audit remediation): the API was published on every
+      # interface of the host; anything public belongs behind the reverse proxy.
+      - "127.0.0.1:3200:4000"
     networks:
       - myev-internal
     healthcheck:
@@ -151,10 +173,18 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: production
+      # LOCAL STACK ONLY: lets a production build boot on the throwaway dev
+      # secrets in this file. Never set this on a real deployment — there the
+      # process must refuse to start without real secrets.
+      ALLOW_INSECURE_DEV_SECRETS: "true"
+      # The web server calls the API over the compose network. Without this
+      # it fell back to http://localhost:4000 — the web container itself —
+      # so the containerised web app could not reach the API at all.
+      BACKEND_API_URL: http://api:4000
     depends_on:
       - api
     ports:
-      - "3100:3000"
+      - "127.0.0.1:3100:3000"
     networks:
       - myev-internal
 
@@ -165,6 +195,10 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: production
+      # LOCAL STACK ONLY: lets a production build boot on the throwaway dev
+      # secrets in this file. Never set this on a real deployment — there the
+      # process must refuse to start without real secrets.
+      ALLOW_INSECURE_DEV_SECRETS: "true"
       LOG_LEVEL: info
       DATABASE_URL: postgresql://myev:myev_dev_password@postgres:5432/myev_media?schema=public
       REDIS_URL: redis://redis:6379
@@ -183,8 +217,8 @@ services:
       # YouTube connector can read a rendered video's bytes (bounded,
       # chunked ranges only — this process never writes media). Same
       # bucket the render-worker below actually writes rendered VIDEO
-      # MediaAssets into (NOT the api service's own `myev-media-dev`
-      # bucket, a separate/unrelated bucket).
+      # MediaAssets into — and, since the audit remediation, the same
+      # bucket the api service uses.
       STORAGE_ENDPOINT: minio
       STORAGE_PORT: "9000"
       STORAGE_USE_SSL: "false"
@@ -234,6 +268,10 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: production
+      # LOCAL STACK ONLY: lets a production build boot on the throwaway dev
+      # secrets in this file. Never set this on a real deployment — there the
+      # process must refuse to start without real secrets.
+      ALLOW_INSECURE_DEV_SECRETS: "true"
       LOG_LEVEL: info
       DATABASE_URL: postgresql://myev:myev_dev_password@postgres:5432/myev_media?schema=public
       REDIS_URL: redis://redis:6379

@@ -17,7 +17,8 @@
  * minutes despite a perfectly valid, unexpired refresh_token.
  */
 import { NextRequest } from "next/server";
-import { GET } from "./route";
+import { GET, PUT } from "./route";
+import { resetSessionRefreshCacheForTests } from "../../../../lib/session-refresh";
 import { ACCESS_TOKEN_COOKIE, REFRESH_TOKEN_COOKIE } from "../../../../lib/auth-cookies";
 
 const mockCookieStore = new Map<string, string>();
@@ -52,6 +53,7 @@ describe("GET /api/backend/[...path] — access-token refresh-on-401/absent", ()
 
   beforeEach(() => {
     mockCookieStore.clear();
+    resetSessionRefreshCacheForTests();
     fetchSpy = jest.fn();
     global.fetch = fetchSpy as unknown as typeof fetch;
   });
@@ -139,5 +141,47 @@ describe("GET /api/backend/[...path] — access-token refresh-on-401/absent", ()
 
     expect(res.status).toBe(400);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([["a/b"], ["a\\b"], ["a?b"], ["a#b"], ["a%2fb"], ["."], ["a b"], [""]])("audit remediation: rejects the unsafe path segment %j", async (segment) => {
+    mockCookieStore.set(ACCESS_TOKEN_COOKIE, "valid-access-token");
+    const res = await GET(makeRequest(), { params: Promise.resolve({ path: ["workspaces", segment] }) });
+    expect(res.status).toBe(400);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("audit remediation: PUT is proxied (it used to 405)", async () => {
+    mockCookieStore.set(ACCESS_TOKEN_COOKIE, "valid-access-token");
+    fetchSpy.mockResolvedValue(jsonResponse({ data: { ok: true } }, 200));
+    const request = new NextRequest("http://localhost:3400/api/backend/workspaces/w1/publishing/accounts/a1/credential", { method: "PUT", body: JSON.stringify({ secret: "x" }) });
+
+    const res = await PUT(request, { params: Promise.resolve({ path: ["workspaces", "w1", "publishing", "accounts", "a1", "credential"] }) });
+
+    expect(res.status).toBe(200);
+    expect(fetchSpy.mock.calls[0][1].method).toBe("PUT");
+    expect(String(fetchSpy.mock.calls[0][0])).toMatch(/\/api\/v1\/workspaces\/w1\/publishing\/accounts\/a1\/credential$/);
+  });
+
+  it("audit remediation: concurrent requests with an expired access token share ONE refresh call", async () => {
+    mockCookieStore.set(REFRESH_TOKEN_COOKIE, "shared-refresh-token");
+    let refreshCalls = 0;
+    fetchSpy.mockImplementation(async (url: string) => {
+      if (String(url).endsWith("/auth/refresh")) {
+        refreshCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return jsonResponse({ data: { access_token: "new-access-token" } }, 200, `${REFRESH_TOKEN_COOKIE}=new-refresh-token; Path=/`);
+      }
+      return jsonResponse({ data: [] }, 200);
+    });
+
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () => GET(makeRequest(), { params: Promise.resolve({ path: ["workspaces"] }) })),
+    );
+
+    expect(refreshCalls).toBe(1);
+    for (const res of responses) {
+      expect(res.status).toBe(200);
+      expect(setCookieValue(res, ACCESS_TOKEN_COOKIE)).toBe("new-access-token");
+    }
   });
 });

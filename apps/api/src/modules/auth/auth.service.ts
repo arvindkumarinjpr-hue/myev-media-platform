@@ -194,14 +194,23 @@ export class AuthService {
     }
   }
 
-  async logout(sessionPublicId: string): Promise<void> {
-    const session = await this.sessionsService.findByPublicId(sessionPublicId);
-    // Idempotent: an already-revoked/unknown session still returns
-    // successfully — the end state (logged out) is already achieved.
-    if (session && session.status !== "REVOKED") {
-      await this.sessionsService.revokeSession(session.id, "LOGOUT");
-    }
-    await this.audit.record({ action: "LOGOUT", entityId: sessionPublicId, entityType: "session" });
+  /**
+   * Audit remediation. Logout used to revoke only the single session named
+   * in the access token — but after any refresh that session is already
+   * ROTATED and the live refresh token belongs to its child, which stayed
+   * ACTIVE: "logged out" left a working refresh token behind. It also
+   * could not run at all once the 15-minute access token had expired.
+   * Logout now revokes the WHOLE session family, located from whichever
+   * credential the caller still has (access-token session id, or the
+   * refresh-token cookie). Idempotent; an unknown credential is a no-op.
+   */
+  async logout(credential: { sessionPublicId?: string; refreshToken?: string }): Promise<void> {
+    const session =
+      (credential.sessionPublicId ? await this.sessionsService.findByPublicId(credential.sessionPublicId).catch(() => null) : null) ??
+      (credential.refreshToken ? await this.prisma.userSession.findUnique({ where: { refreshTokenHash: this.tokenService.hashToken(credential.refreshToken) } }) : null);
+    if (!session) return;
+    await this.prisma.$transaction((tx) => this.sessionsService.revokeFamilyWithinTransaction(tx, session.familyId, "LOGOUT"));
+    await this.audit.record({ action: "LOGOUT", actorUserId: session.userId, entityId: session.publicId, entityType: "session" });
   }
 
   async forgotPassword(email: string, context: SessionContext): Promise<void> {
@@ -291,7 +300,14 @@ export class AuthService {
       let activatedMemberships: { workspaceId: string }[] = [];
 
       if (isActivation) {
-        await tx.user.update({ where: { id: token.userId }, data: { status: "ACTIVE", activatedAt: new Date() } });
+        // Audit remediation: activation only ever completes a
+        // PENDING_ACTIVATION account. Guarded so a stale activation token
+        // can never flip a DISABLED account back to ACTIVE; throwing rolls
+        // this whole transaction back (the password write included).
+        const activated = await tx.user.updateMany({ where: { id: token.userId, status: "PENDING_ACTIVATION" }, data: { status: "ACTIVE", activatedAt: new Date() } });
+        if (activated.count !== 1) {
+          throw new ForbiddenException({ code: "AUTH_ACCOUNT_NOT_ACTIVATABLE", message: "This account cannot be activated. Contact your administrator." });
+        }
 
         // Module 1C Engineering Plan §2.C′: activation is a user-level
         // event — every PENDING_ACTIVATION membership this user holds,

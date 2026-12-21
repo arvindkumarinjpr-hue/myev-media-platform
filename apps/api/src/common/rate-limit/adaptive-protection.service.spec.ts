@@ -9,6 +9,10 @@ import { AdaptiveProtectionService } from "./adaptive-protection.service";
 const redisMock = {
   incr: jest.fn(),
   expire: jest.fn(),
+  // The service performs INCR+EXPIRE as one atomic script (audit
+  // remediation); this spec keeps expressing counter behaviour through
+  // the `incr` stub, which the script call is routed to.
+  eval: jest.fn(),
   get: jest.fn(),
   del: jest.fn(),
   ttl: jest.fn(),
@@ -24,6 +28,10 @@ const redisMock = {
   status: "ready" as string,
   connect: jest.fn(),
 };
+const routeEvalThroughIncr = (): void => {
+  redisMock.eval.mockImplementation((): unknown => (redisMock.incr as jest.Mock)());
+};
+routeEvalThroughIncr();
 
 jest.mock("ioredis", () => {
   return {
@@ -64,7 +72,7 @@ describe("AdaptiveProtectionService", () => {
 
       const first = await service.recordFailedAttempt("user@example.com", 5, 900);
       expect(first.locked).toBe(false);
-      expect(redisMock.expire).toHaveBeenCalledWith("login:failed:user@example.com", 900);
+      expect(redisMock.eval).toHaveBeenCalledWith(expect.stringContaining("EXPIRE"), 1, "login:failed:user@example.com", "900");
 
       const fifth = await service.recordFailedAttempt("user@example.com", 5, 900);
       expect(fifth.locked).toBe(true);

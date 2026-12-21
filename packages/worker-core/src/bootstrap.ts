@@ -2,7 +2,7 @@ import "reflect-metadata";
 import { NestFactory } from "@nestjs/core";
 import type { INestApplicationContext } from "@nestjs/common";
 import { Logger } from "nestjs-pino";
-import type { ShutdownOutcomeTracker } from "@myev/shared";
+import { assertProductionSecrets, type ShutdownOutcomeTracker } from "@myev/shared";
 import { SHUTDOWN_TRACKER } from "./shutdown/shutdown.module";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -17,6 +17,9 @@ type NestAppModule = any;
  * handling / bounded-shutdown / readiness-race property is preserved.
  */
 export async function bootstrapWorker(appModule: NestAppModule, serviceName: string): Promise<void> {
+  // Audit remediation: fail fast on missing / placeholder secrets in
+  // production. Workers sign no tokens, so no JWT secret is required here.
+  assertProductionSecrets(process.env, ["credentialEncryptionKey", "database"]);
   const shutdownSignals: NodeJS.Signals[] = ["SIGTERM", "SIGINT"];
   let shuttingDown = false;
   // eslint-disable-next-line prefer-const

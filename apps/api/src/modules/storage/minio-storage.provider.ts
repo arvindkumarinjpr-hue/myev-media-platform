@@ -1,11 +1,12 @@
 import { createHash } from "crypto";
-import { Injectable, Logger, type OnModuleInit } from "@nestjs/common";
+import { Injectable, Logger, Optional, type OnModuleInit } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { CreateBucketCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { createPresignedPost } from "@aws-sdk/s3-presigned-post";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import type { Readable } from "stream";
 import type { AppConfig } from "../../config/configuration";
+import { PrismaService } from "../../prisma/prisma.service";
 import type {
   HeadObjectResult,
   PresignedUploadInstruction,
@@ -47,7 +48,13 @@ export class MinioStorageProvider implements StorageProvider, OnModuleInit {
   private readonly bucket: string;
   private readonly healthCheckUrl: string;
 
-  constructor(private readonly config: ConfigService<AppConfig, true>) {
+  /** objectKey -> bucket, for objects known to live outside this process's own bucket. Bounded. */
+  private readonly foreignBucketByKey = new Map<string, string>();
+
+  constructor(
+    private readonly config: ConfigService<AppConfig, true>,
+    @Optional() private readonly prisma?: PrismaService,
+  ) {
     const storage = this.config.get("storage", { infer: true });
     const protocol = storage.useSsl ? "https" : "http";
     const endpoint = `${protocol}://${storage.endpoint}:${storage.port}`;
@@ -111,6 +118,44 @@ export class MinioStorageProvider implements StorageProvider, OnModuleInit {
     };
   }
 
+  /**
+   * Audit remediation — which bucket an EXISTING object lives in.
+   *
+   * The API and the workers are deployed with different bucket names, and
+   * every MediaAsset row records the bucket it was actually written to.
+   * Always using this process's own bucket meant a worker-produced asset
+   * (a rendered video, a generated image) could not be downloaded through
+   * the API.
+   *
+   * The configured bucket is checked first (one HEAD) and used whenever
+   * the object is there — the pre-existing behaviour. Only when it is not
+   * is the asset's recorded bucket used instead. New uploads always go to
+   * the configured bucket.
+   */
+  private async resolveObjectBucket(key: string): Promise<string> {
+    const cached = this.foreignBucketByKey.get(key);
+    if (cached) return cached;
+    if (!this.prisma) return this.bucket;
+    try {
+      await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));
+      return this.bucket;
+    } catch (error) {
+      const e = error as { name?: string; $metadata?: { httpStatusCode?: number } };
+      if (!(e?.name === "NotFound" || e?.name === "NoSuchKey" || e?.$metadata?.httpStatusCode === 404)) return this.bucket;
+    }
+    try {
+      const asset = await this.prisma.mediaAsset.findUnique({ where: { objectKey: key }, select: { bucket: true } });
+      if (asset?.bucket && asset.bucket !== this.bucket) {
+        if (this.foreignBucketByKey.size >= 2_000) this.foreignBucketByKey.clear();
+        this.foreignBucketByKey.set(key, asset.bucket);
+        return asset.bucket;
+      }
+    } catch (error) {
+      this.logger.warn(`Could not resolve the bucket for an object key; using the configured bucket (${(error as Error).message}).`);
+    }
+    return this.bucket;
+  }
+
   async putObject(input: { key: string; body: Buffer; contentType: string }, options?: StorageOperationOptions): Promise<void> {
     await this.client.send(
       new PutObjectCommand({ Bucket: this.bucket, Key: input.key, Body: input.body, ContentType: input.contentType }),
@@ -119,8 +164,9 @@ export class MinioStorageProvider implements StorageProvider, OnModuleInit {
   }
 
   async headObject(key: string, options?: StorageOperationOptions): Promise<HeadObjectResult> {
+    const bucket = await this.resolveObjectBucket(key);
     try {
-      const result = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }), {
+      const result = await this.client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }), {
         abortSignal: options?.signal,
       });
       return {
@@ -136,8 +182,9 @@ export class MinioStorageProvider implements StorageProvider, OnModuleInit {
   }
 
   async inspectObjectPrefix(key: string, maxBytes: number, options?: StorageOperationOptions): Promise<Buffer> {
+    const bucket = await this.resolveObjectBucket(key);
     const result = await this.client.send(
-      new GetObjectCommand({ Bucket: this.bucket, Key: key, Range: `bytes=0-${maxBytes - 1}` }),
+      new GetObjectCommand({ Bucket: bucket, Key: key, Range: `bytes=0-${maxBytes - 1}` }),
       { abortSignal: options?.signal },
     );
     if (!result.Body) return Buffer.alloc(0);
@@ -145,7 +192,8 @@ export class MinioStorageProvider implements StorageProvider, OnModuleInit {
   }
 
   async computeSha256(key: string, options?: StorageOperationOptions): Promise<string> {
-    const result = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }), {
+    const bucket = await this.resolveObjectBucket(key);
+    const result = await this.client.send(new GetObjectCommand({ Bucket: bucket, Key: key }), {
       abortSignal: options?.signal,
     });
     if (!result.Body) throw new Error(`computeSha256: object ${key} has no body`);
@@ -161,8 +209,9 @@ export class MinioStorageProvider implements StorageProvider, OnModuleInit {
     expiresInSeconds: number;
     downloadFilename?: string;
   }): Promise<{ downloadUrl: string; expiresAt: Date }> {
+    const bucket = await this.resolveObjectBucket(input.key);
     const command = new GetObjectCommand({
-      Bucket: this.bucket,
+      Bucket: bucket,
       Key: input.key,
       ResponseContentDisposition: input.downloadFilename ? `attachment; filename="${input.downloadFilename}"` : undefined,
     });
@@ -171,7 +220,8 @@ export class MinioStorageProvider implements StorageProvider, OnModuleInit {
   }
 
   async deleteObject(key: string, options?: StorageOperationOptions): Promise<void> {
-    await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }), { abortSignal: options?.signal });
+    const bucket = await this.resolveObjectBucket(key);
+    await this.client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }), { abortSignal: options?.signal });
   }
 
   async healthCheck(): Promise<{ healthy: boolean; detail?: string }> {

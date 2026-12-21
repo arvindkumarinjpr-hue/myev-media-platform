@@ -227,8 +227,8 @@ Modules 2 and 3 are independent of each other (parallelizable). Modules 10 and 1
 | Module | Status | Depends on status |
 |---|---|---|
 | 1 | COMPLETE / FROZEN | — |
-| 2 | NOT STARTED | Module 1 ✓ |
-| 3 | NOT STARTED | Module 1 ✓ |
+| 2 | COMPLETE / FROZEN (`v2.0.0-module-2-frozen`) | Module 1 ✓ |
+| 3 | COMPLETE / FROZEN (`v3.0.0-module-3-frozen`) | Module 1 ✓ |
 | 4 | COMPLETE / FROZEN | Modules 2, 3 ✓ |
 | 5 | FUNCTIONALLY COMPLETE / FROZEN | Module 4 ✓ |
 | 6 | FUNCTIONALLY COMPLETE / FROZEN | Module 5 ✓ |

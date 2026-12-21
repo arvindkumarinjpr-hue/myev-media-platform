@@ -41,6 +41,8 @@ export * from "./agent-framework/agent-execution-result";
 export * from "./agent-framework/test-agent";
 export * from "./testing/unreachable-redis";
 export * from "./agent-framework/agent-execution-resolver";
+export * from "./agent-framework/agent-context-hardening";
+export * from "./config/production-secrets";
 export * from "./agent-framework/agents/research-agent";
 export * from "./agent-framework/agents/blog-brief-agent";
 export * from "./agent-framework/agents/blog-outline-agent";
