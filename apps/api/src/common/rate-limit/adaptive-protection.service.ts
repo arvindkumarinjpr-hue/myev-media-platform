@@ -67,10 +67,7 @@ export class AdaptiveProtectionService implements OnModuleDestroy {
     const redisKey = `login:failed:${key}`;
     if (this.redisAvailable) {
       try {
-        const count = await this.redis.incr(redisKey);
-        if (count === 1) {
-          await this.redis.expire(redisKey, lockWindowSeconds);
-        }
+        const count = await this.incrementWithTtl(redisKey, lockWindowSeconds);
         return { locked: count >= threshold, attempts: count };
       } catch (error) {
         this.degradeToFallback(error as Error);
@@ -110,10 +107,7 @@ export class AdaptiveProtectionService implements OnModuleDestroy {
     const redisKey = `ratelimit:${key}`;
     if (this.redisAvailable) {
       try {
-        const count = await this.redis.incr(redisKey);
-        if (count === 1) {
-          await this.redis.expire(redisKey, windowSeconds);
-        }
+        const count = await this.incrementWithTtl(redisKey, windowSeconds);
         if (count > limit) {
           const ttl = await this.redis.ttl(redisKey);
           return { allowed: false, retryAfterSeconds: ttl > 0 ? ttl : windowSeconds };
@@ -124,6 +118,23 @@ export class AdaptiveProtectionService implements OnModuleDestroy {
       }
     }
     return this.checkRateLimitInMemory(redisKey, limit, windowSeconds);
+  }
+
+  /**
+   * Audit remediation: INCR and EXPIRE as ONE atomic step. As two separate
+   * commands, a crash or connection drop between them left a counter with
+   * no TTL — a login lockout or rate limit that then never expired. The
+   * script also re-arms a missing TTL on an existing key, healing any such
+   * counter left behind by the old code.
+   */
+  private async incrementWithTtl(redisKey: string, ttlSeconds: number): Promise<number> {
+    const result = await this.redis.eval(
+      "local c = redis.call('INCR', KEYS[1]) if c == 1 or redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end return c",
+      1,
+      redisKey,
+      String(ttlSeconds),
+    );
+    return Number(result);
   }
 
   isRedisAvailable(): boolean {

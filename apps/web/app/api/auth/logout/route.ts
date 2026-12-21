@@ -6,12 +6,19 @@ import { ACCESS_TOKEN_COOKIE, REFRESH_TOKEN_COOKIE } from "../../../../lib/auth-
 export async function POST(): Promise<Response> {
   const cookieStore = await cookies();
   const accessToken = cookieStore.get(ACCESS_TOKEN_COOKIE)?.value;
+  const refreshToken = cookieStore.get(REFRESH_TOKEN_COOKIE)?.value;
 
-  if (accessToken) {
-    // Best-effort — the session is being torn down client-side either way.
+  // Audit remediation: the backend session is revoked even when the
+  // 15-minute access cookie has already expired — the refresh cookie alone
+  // identifies it. (It used to skip the backend entirely in that case,
+  // leaving a live refresh token behind after "logout".)
+  if (accessToken || refreshToken) {
     await fetch(`${backendUrl()}/api/v1/auth/logout`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${accessToken}` },
+      headers: {
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        ...(refreshToken ? { Cookie: `${REFRESH_TOKEN_COOKIE}=${refreshToken}` } : {}),
+      },
     }).catch(() => undefined);
   }
 
