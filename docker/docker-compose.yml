@@ -51,8 +51,15 @@ services:
     # No `ports:` — not reachable from the host.
 
   minio:
-    image: minio/minio:latest
+    # The official `minio/minio` image was withdrawn from Docker Hub and
+    # Quay (every pull now fails), which broke this stack and CI. This is
+    # Chainguard's build of the same MinIO server: same CLI, same env vars,
+    # same on-disk format. `latest` is the only tag its free tier offers.
+    image: cgr.dev/chainguard/minio:latest
     restart: unless-stopped
+    # That image runs as an unprivileged user by default; root here keeps
+    # an existing root-owned `minio-data` volume readable and writable.
+    user: "0:0"
     command: ["server", "/data"]
     environment:
       MINIO_ROOT_USER: myev_minio_admin
@@ -62,7 +69,13 @@ services:
     networks:
       - myev-internal
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      # No curl in this image: ask the liveness endpoint with bash alone
+      # (HTTP/1.1 with a Host header — MinIO answers 400 to a bare HTTP/1.0).
+      test:
+        - CMD
+        - bash
+        - -c
+        - "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /minio/health/live HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && read -r status <&3 && [[ $$status == *200* ]]"
       interval: 5s
       timeout: 5s
       retries: 10

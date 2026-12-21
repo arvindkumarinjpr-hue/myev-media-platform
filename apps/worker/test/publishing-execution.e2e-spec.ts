@@ -6,7 +6,8 @@ import { AppModule } from "../src/app.module";
 import { PUBLISHING_PROVIDER_REGISTRY } from "../src/publishing/publishing-provider-registry.module";
 import { PublishingCredentialCryptoService } from "../src/publishing/publishing-credential-crypto.service";
 import { PublishingDispatchService } from "../src/publishing/publishing-dispatch.service";
-import { PublishingExecutionService } from "../src/publishing/publishing-execution.service";
+import { PUBLISHING_EXECUTION_STALE_AFTER_MS, PublishingExecutionService } from "../src/publishing/publishing-execution.service";
+import { PublishingStaleTargetSweeper } from "../src/publishing/publishing-stale-target.sweeper";
 import type { ContentItemStatus, ContentType, PublicationTarget } from "../../api/generated/prisma";
 
 /** Module 9 Phase 9.4 — a minimal, valid ContentVersion.body.blogDraft fixture (see blog-publishing-content.ts's own BlogPublishingDraft shape). */
@@ -263,7 +264,90 @@ describe("Worker (e2e) — Module 9 Phase 9.3 durable publish execution", () => 
     });
   });
 
+  describe("audit remediation — interrupted (stuck PUBLISHING) execution recovery", () => {
+    async function createPublishingTarget(ageMs: number) {
+      const ws = await createTestWorkspace();
+      const item = await createReadyBlogContentItem(ws, ws.userId);
+      const channel = await createChannelAccount(ws, ws.userId, "WORDPRESS");
+      const target = await createQueuedTarget(ws, ws.userId, item.id, channel.id);
+      const startedAt = new Date(Date.now() - ageMs);
+      await prisma.publicationTarget.update({ where: { id: target.id }, data: { status: "PUBLISHING" } });
+      await prisma.publishAttempt.create({ data: { publicationTargetId: target.id, fromStatus: "QUEUED", toStatus: "PUBLISHING", occurredAt: startedAt, detail: { reason: "execution_started" } } });
+      await prisma.$executeRaw`UPDATE publication_targets SET updated_at = ${startedAt} WHERE id = ${target.id}::uuid`;
+      return { ws, target };
+    }
+
+    it("a FRESH PUBLISHING target is left untouched and the redelivery is asked to retry later", async () => {
+      const { ws, target } = await createPublishingTarget(5_000);
+      const outcome = await execution.execute(ws.publicId, target.publicId);
+      expect(outcome).toMatchObject({ kind: "retryable", errorCode: "PUBLISHING_EXECUTION_IN_PROGRESS" });
+      const after = await prisma.publicationTarget.findUniqueOrThrow({ where: { id: target.id } });
+      expect(after.status).toBe("PUBLISHING");
+      expect(publishCallsByTargetPublicId.get(target.publicId) ?? 0).toBe(0);
+    });
+
+    it("a STALE PUBLISHING target is recovered on redelivery: PUBLISHING -> FAILED -> QUEUED -> PUBLISHING -> PUBLISHED", async () => {
+      const { ws, target } = await createPublishingTarget(PUBLISHING_EXECUTION_STALE_AFTER_MS + 60_000);
+      const outcome = await execution.execute(ws.publicId, target.publicId);
+      expect(outcome.kind).toBe("success");
+      const after = await prisma.publicationTarget.findUniqueOrThrow({ where: { id: target.id } });
+      expect(after.status).toBe("PUBLISHED");
+      expect(after.retryCount).toBe(1);
+      const attempts = await prisma.publishAttempt.findMany({ where: { publicationTargetId: target.id }, orderBy: { occurredAt: "asc" } });
+      expect(attempts.map((a) => `${a.fromStatus}->${a.toStatus}`)).toEqual(["QUEUED->PUBLISHING", "PUBLISHING->FAILED", "FAILED->QUEUED", "QUEUED->PUBLISHING", "PUBLISHING->PUBLISHED"]);
+    });
+
+    it("the sweeper moves only STALE PUBLISHING targets to FAILED (retryable), never calling a provider", async () => {
+      const stale = await createPublishingTarget(PUBLISHING_EXECUTION_STALE_AFTER_MS + 60_000);
+      const fresh = await createPublishingTarget(5_000);
+      const sweeper = moduleRef.get(PublishingStaleTargetSweeper);
+      expect(await sweeper.sweep()).toBeGreaterThanOrEqual(1);
+
+      const staleAfter = await prisma.publicationTarget.findUniqueOrThrow({ where: { id: stale.target.id } });
+      expect(staleAfter.status).toBe("FAILED");
+      expect(staleAfter.lastErrorCode).toBe("PUBLISHING_EXECUTION_INTERRUPTED");
+      const freshAfter = await prisma.publicationTarget.findUniqueOrThrow({ where: { id: fresh.target.id } });
+      expect(freshAfter.status).toBe("PUBLISHING");
+      expect(publishCallsByTargetPublicId.get(stale.target.publicId) ?? 0).toBe(0);
+    });
+
+    it("two concurrent executions of one QUEUED target publish exactly once", async () => {
+      const ws = await createTestWorkspace();
+      const item = await createReadyBlogContentItem(ws, ws.userId);
+      const channel = await createChannelAccount(ws, ws.userId, "WORDPRESS");
+      const target = await createQueuedTarget(ws, ws.userId, item.id, channel.id);
+      outcomeByTargetPublicId.set(target.publicId, "success");
+
+      const outcomes = await Promise.all([execution.execute(ws.publicId, target.publicId), execution.execute(ws.publicId, target.publicId)]);
+      expect(outcomes.filter((o) => o.kind === "success")).toHaveLength(1);
+      expect(publishCallsByTargetPublicId.get(target.publicId)).toBe(1);
+      const after = await prisma.publicationTarget.findUniqueOrThrow({ where: { id: target.id } });
+      expect(after.status).toBe("PUBLISHED");
+    });
+  });
+
   describe("scheduled dispatch", () => {
+    it("disables the target's one-off ScheduledJob when it fires, so it can never fire again next year", async () => {
+      const ws = await createTestWorkspace();
+      const item = await createReadyBlogContentItem(ws, ws.userId);
+      const channel = await createChannelAccount(ws, ws.userId, "WORDPRESS");
+      const publication = await prisma.publication.create({ data: { workspaceId: ws.id, contentItemId: item.id, requestedById: ws.userId, scheduledFor: new Date() } });
+      const target = await prisma.publicationTarget.create({
+        data: { workspaceId: ws.id, publicationId: publication.id, contentItemId: item.id, channelAccountId: channel.id, status: "SCHEDULED", idempotencyKey: `publish:${publication.publicId}:${randomUUID()}` },
+      });
+      const schedule = await prisma.scheduledJob.create({
+        data: { workspaceId: ws.id, jobType: "publishing.dispatch.v1", payloadMetadata: { workspacePublicId: ws.publicId, publicationTargetPublicId: target.publicId }, cronExpression: "0 12 1 1 *", timezone: "UTC", nextRunAt: new Date(), createdById: ws.userId },
+      });
+      const unrelated = await prisma.scheduledJob.create({
+        data: { workspaceId: ws.id, jobType: "publishing.dispatch.v1", payloadMetadata: { workspacePublicId: ws.publicId, publicationTargetPublicId: randomUUID() }, cronExpression: "0 12 1 1 *", timezone: "UTC", nextRunAt: new Date(), createdById: ws.userId },
+      });
+
+      await dispatch.dispatchScheduledTarget(ws.publicId, target.publicId);
+
+      expect((await prisma.scheduledJob.findUniqueOrThrow({ where: { id: schedule.id } })).enabled).toBe(false);
+      expect((await prisma.scheduledJob.findUniqueOrThrow({ where: { id: unrelated.id } })).enabled).toBe(true);
+    });
+
     it("dispatches a SCHEDULED target to QUEUED and creates its publishing.execute.v1 BackgroundJob exactly once", async () => {
       const ws = await createTestWorkspace();
       const item = await createReadyBlogContentItem(ws, ws.userId);

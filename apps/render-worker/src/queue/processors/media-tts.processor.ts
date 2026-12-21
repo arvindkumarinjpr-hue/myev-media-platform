@@ -53,7 +53,15 @@ export class MediaTtsProcessor {
       where: { id: job.id, status: "QUEUED" },
       data: { status: "RUNNING", startedAt: job.startedAt ?? new Date(), backgroundJobId: context.jobId },
     });
-    if (claimed.count === 0) return { mediaJobPublicId: job.publicId };
+    if (claimed.count === 0) {
+      // Audit remediation: not QUEUED any more. If it is RUNNING under
+      // THIS SAME BackgroundJob, this delivery is the engine's own retry of
+      // an attempt that never reached a terminal write (worker crash, or
+      // the engine-side timeout) — re-claim and run again instead of
+      // reporting a false success that left the row RUNNING forever.
+      const reclaimed = await this.prisma.mediaJob.updateMany({ where: { id: job.id, status: "RUNNING", backgroundJobId: context.jobId }, data: { startedAt: new Date() } });
+      if (reclaimed.count === 0) return { mediaJobPublicId: job.publicId };
+    }
 
     const input = job.inputPayload as Record<string, unknown>;
     const text = String(input.text ?? "");

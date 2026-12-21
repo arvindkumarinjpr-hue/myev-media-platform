@@ -39,14 +39,23 @@ const NON_BODY_KEYS = new Set(["metadata", "meta", "seo", "frontmatter"]);
 
 @Injectable()
 export class ScoringInputBuilder {
-  build(item: ContentItemForScoring, kp: KnowledgePackContextForScoring): ScoringInput {
+  build(item: ContentItemForScoring, kp: KnowledgePackContextForScoring, target: { primaryKeyword?: string; secondaryKeywords?: string[] } = {}): ScoringInput {
     const body = item.currentVersionBody;
     const headings = this.extractHeadings(body);
     const bodyText = this.extractText(body);
     // Link/media syntax is markup — it must be detected on the RAW
     // strings, before extractText()'s stripMarkup() removes it.
     const rawText = this.collectRawStrings(body).join("\n");
-    const primaryKeyword = kp.keywords[0];
+    // An explicit per-item target (the blog brief's own keywords) wins
+    // over the pack's first keyword, and is always part of the target set.
+    const primaryKeyword = target.primaryKeyword ?? kp.keywords[0];
+    const seen = new Set<string>();
+    const targetKeywords = [...(target.primaryKeyword ? [target.primaryKeyword] : []), ...(target.secondaryKeywords ?? []), ...kp.keywords].filter((k) => {
+      const key = k.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
 
     return {
       contentType: item.contentType,
@@ -58,7 +67,7 @@ export class ScoringInputBuilder {
       externalLinkCount: this.countExternalLinks(rawText),
       mediaReferenceCount: this.countMediaReferences(body, rawText),
       metadata: this.extractMetadata(body),
-      targetKeywords: kp.keywords,
+      targetKeywords,
       ...(primaryKeyword ? { primaryKeyword } : {}),
       brandTerms: kp.brandTerms,
       knowledgePackActive: kp.active,
