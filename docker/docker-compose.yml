@@ -44,7 +44,7 @@ services:
   postgres-backup:
     # Tag = Postgres major (must match the server above: pg_dump refuses a
     # NEWER server) + the upstream commit it was built from. Never `latest`.
-    image: prodrigestivill/postgres-backup-local:16-alpine-8cdc61e
+    image: prodrigestivill/postgres-backup-local:19-alpine-8cdc61e
     restart: unless-stopped
     environment:
       POSTGRES_HOST: postgres
