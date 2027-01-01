@@ -5,7 +5,7 @@
 # apps/worker image (node:24-alpine, no browser) — the whole point of the
 # render-worker extraction is that Chromium / Remotion never enter the
 # general worker.
-FROM node:24-bookworm-slim AS base
+FROM node:26-bookworm-slim AS base
 RUN corepack enable && corepack prepare pnpm@11.17.0 --activate
 ENV CI=true
 RUN pnpm config set store-dir /pnpm-store && pnpm config set fetch-retries 5 && pnpm config set fetch-timeout 120000
@@ -73,7 +73,7 @@ RUN --mount=type=cache,id=pnpm-store,target=/pnpm-store,sharing=locked \
     pnpm --filter=@myev/render-worker deploy --prod --legacy /deploy-out
 
 # ---- runtime ----
-FROM node:24-bookworm-slim AS runtime
+FROM node:26-bookworm-slim AS runtime
 
 # Remotion / Chrome Headless Shell system libraries + fonts. Only what
 # the headless renderer genuinely needs — verified against Remotion
