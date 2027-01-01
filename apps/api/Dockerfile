@@ -1,6 +1,6 @@
 # Node.js 24 LTS — approved technology baseline, matches the live CloudPanel
 # runtime on app.myevmedia.com.
-FROM node:24-alpine AS base
+FROM node:26-alpine AS base
 RUN corepack enable && corepack prepare pnpm@11.17.0 --activate
 ENV CI=true
 RUN pnpm config set store-dir /pnpm-store && \
@@ -73,7 +73,7 @@ RUN --mount=type=cache,id=pnpm-store,target=/pnpm-store,sharing=locked \
     pnpm --filter=@myev/api deploy --prod --legacy /deploy-out
 
 # ---- runtime: minimal image — no dev tooling present at all ----
-FROM node:24-alpine AS runtime
+FROM node:26-alpine AS runtime
 WORKDIR /repo/apps/api
 COPY --from=deploy /deploy-out/node_modules ./node_modules
 COPY --from=deploy /deploy-out/package.json ./package.json
