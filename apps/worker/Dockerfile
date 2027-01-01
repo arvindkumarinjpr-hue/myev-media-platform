@@ -94,4 +94,7 @@ RUN nested_nm="$(find ./node_modules/.pnpm -maxdepth 2 -type d -name node_module
     mkdir -p "$nested_nm/apps/api" && \
     ln -s /repo/apps/api/generated "$nested_nm/apps/api/generated"
 ENV NODE_ENV=production
+# Audit remediation: do not run as root (no HTTP surface, writes nothing
+# outside the OS temp dir).
+USER node
 CMD ["node", "dist/main.js"]

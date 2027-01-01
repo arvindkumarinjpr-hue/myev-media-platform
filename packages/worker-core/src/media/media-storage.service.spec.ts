@@ -174,4 +174,44 @@ describe("MediaStorageService (official @aws-sdk/client-s3)", () => {
     expect(await service.getBytes("k", 1024)).toEqual(Buffer.from("hello"));
     expect(send.mock.calls[0][0]).toBeInstanceOf(GetObjectCommand);
   });
+
+  describe("audit remediation — reading an object recorded in another bucket", () => {
+    function serviceWithRecordedBucket(recorded: string | null): MediaStorageService {
+      const base = makeService();
+      const config = { get: () => ({ endpoint: "localhost", port: 9000, useSsl: false, region: "us-east-1", bucket: base.bucket, accessKey: "ak", secretKey: "sk", forcePathStyle: true, providerIdentity: "MINIO", autoCreateBucket: true }) };
+      const prisma = { mediaAsset: { findUnique: jest.fn().mockResolvedValue(recorded ? { bucket: recorded } : null) } };
+      return new MediaStorageService(config as never, prisma as never);
+    }
+    const missing = () => Object.assign(new Error("nf"), { name: "NotFound", $metadata: { httpStatusCode: 404 } });
+
+    it("uses the configured bucket when the object is there — no lookup, no second call", async () => {
+      const send = jest.spyOn(S3Client.prototype, "send").mockResolvedValue({ ContentLength: 5, ContentType: "video/mp4" } as never);
+      const head = await serviceWithRecordedBucket("api-bucket").headObject("k");
+      expect(head.sizeBytes).toBe(5);
+      expect(send.mock.calls.map((c) => (c[0] as HeadObjectCommand).input.Bucket)).toEqual(["media-test"]);
+    });
+
+    it("falls back to the asset's recorded bucket when the configured one does not have it, and remembers it", async () => {
+      const send = jest.spyOn(S3Client.prototype, "send").mockImplementation((cmd) => {
+        const bucket = (cmd as HeadObjectCommand).input.Bucket;
+        return bucket === "api-bucket" ? Promise.resolve({ ContentLength: 9 } as never) : Promise.reject(missing());
+      });
+      const service = serviceWithRecordedBucket("api-bucket");
+      expect((await service.headObject("k")).sizeBytes).toBe(9);
+      expect((await service.headObject("k")).sizeBytes).toBe(9);
+      expect(send.mock.calls.map((c) => (c[0] as HeadObjectCommand).input.Bucket)).toEqual(["media-test", "api-bucket", "api-bucket"]);
+    });
+
+    it("still reports the object missing when no other bucket is recorded", async () => {
+      jest.spyOn(S3Client.prototype, "send").mockRejectedValue(missing() as never);
+      await expect(serviceWithRecordedBucket(null).headObject("k")).rejects.toMatchObject({ name: "NotFound" });
+      await expect(serviceWithRecordedBucket("media-test").headObject("k")).rejects.toMatchObject({ name: "NotFound" });
+    });
+
+    it("does not treat other errors as a missing object", async () => {
+      const send = jest.spyOn(S3Client.prototype, "send").mockRejectedValue(Object.assign(new Error("denied"), { name: "AccessDenied", $metadata: { httpStatusCode: 403 } }) as never);
+      await expect(serviceWithRecordedBucket("api-bucket").headObject("k")).rejects.toMatchObject({ name: "AccessDenied" });
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+  });
 });

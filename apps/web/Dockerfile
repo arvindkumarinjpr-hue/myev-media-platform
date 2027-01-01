@@ -43,4 +43,8 @@ COPY --from=build /repo/apps/web/.next/static ./apps/web/.next/static
 COPY --from=build /repo/apps/web/public ./apps/web/public
 ENV NODE_ENV=production
 EXPOSE 3000
+# Audit remediation: do not run as root. Next only needs to write its
+# runtime cache.
+RUN mkdir -p apps/web/.next/cache && chown -R node:node apps/web/.next/cache
+USER node
 CMD ["node", "apps/web/server.js"]

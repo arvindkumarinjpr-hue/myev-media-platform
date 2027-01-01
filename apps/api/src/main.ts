@@ -4,7 +4,7 @@ import { ConfigService } from "@nestjs/config";
 import { ValidationPipe, type INestApplication } from "@nestjs/common";
 import { Logger } from "nestjs-pino";
 import cookieParser from "cookie-parser";
-import type { ShutdownOutcomeTracker } from "@myev/shared";
+import { assertProductionSecrets, type ShutdownOutcomeTracker } from "@myev/shared";
 import { AppModule } from "./app.module";
 import type { AppConfig } from "./config/configuration";
 import { SHUTDOWN_TRACKER } from "./shutdown/shutdown.module";
@@ -18,6 +18,9 @@ function parseTrustProxy(raw: string | undefined): string | number | boolean {
 }
 
 async function bootstrap(): Promise<void> {
+  // Audit remediation: fail fast (before anything listens) on missing or
+  // placeholder secrets in production — see production-secrets.ts.
+  assertProductionSecrets(process.env, ["jwt", "credentialEncryptionKey", "database", "storage"]);
   const shutdownSignals: NodeJS.Signals[] = ["SIGTERM", "SIGINT"];
   let shuttingDown = false;
   // Must stay `let`, pre-declared as undefined, NOT folded into a single
@@ -110,6 +113,19 @@ async function bootstrap(): Promise<void> {
   // connecting from a public address can never spoof its own IP. Override
   // with TRUST_PROXY (an Express "trust proxy" value) for other topologies.
   (resolvedApp as unknown as { set(key: string, value: unknown): void }).set("trust proxy", parseTrustProxy(process.env.TRUST_PROXY));
+  // Audit remediation: baseline security headers. This API only ever
+  // serves JSON, so the strictest values apply with no exceptions (set
+  // directly rather than via a dependency: there is nothing to configure).
+  (resolvedApp as unknown as { disable(key: string): void }).disable("x-powered-by");
+  resolvedApp.use((_req: unknown, res: { setHeader(name: string, value: string): void }, next: () => void) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Cross-Origin-Resource-Policy", "same-site");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+    if (process.env.NODE_ENV === "production") res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    next();
+  });
   resolvedApp.use(cookieParser());
   resolvedApp.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
   app = resolvedApp;
