@@ -11,7 +11,7 @@
     "test": "jest"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.32.1",
+    "@anthropic-ai/sdk": "^1.25.0",
     "@google/genai": "^0.15.0",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.1",
