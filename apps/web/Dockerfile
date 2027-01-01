@@ -1,4 +1,4 @@
-FROM node:24-alpine AS base
+FROM node:26-alpine AS base
 RUN corepack enable && corepack prepare pnpm@11.17.0 --activate
 ENV CI=true
 RUN pnpm config set store-dir /pnpm-store && \
@@ -36,7 +36,7 @@ RUN pnpm build
 # runtime (traced dependency subset only) — no separate prod-deps stage
 # needed here, unlike api/worker. Nothing dev-only (webpack, eslint, the
 # TypeScript compiler) is present in the standalone output.
-FROM node:24-alpine AS runtime
+FROM node:26-alpine AS runtime
 WORKDIR /app
 COPY --from=build /repo/apps/web/.next/standalone ./
 COPY --from=build /repo/apps/web/.next/static ./apps/web/.next/static
