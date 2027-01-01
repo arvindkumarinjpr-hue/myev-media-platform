@@ -7,6 +7,7 @@ import { PublishingMediaReaderService } from "./publishing-media-reader.service"
 import { PublishingProviderRegistryModule } from "./publishing-provider-registry.module";
 import { PublishingProviderResolverService } from "./publishing-provider-resolver.service";
 import { PublishingReadinessService } from "./publishing-readiness.service";
+import { PublishingStaleTargetSweeper } from "./publishing-stale-target.sweeper";
 
 /**
  * Module 9 Phase 9.3 — this worker process's own Publishing wiring:
@@ -26,7 +27,8 @@ import { PublishingReadinessService } from "./publishing-readiness.service";
     PublishingExecutionService,
     PublishingDispatchQueueService,
     PublishingDispatchService,
+    PublishingStaleTargetSweeper,
   ],
-  exports: [PublishingCredentialCryptoService, PublishingProviderResolverService, PublishingReadinessService, PublishingExecutionService, PublishingDispatchService],
+  exports: [PublishingCredentialCryptoService, PublishingProviderResolverService, PublishingReadinessService, PublishingExecutionService, PublishingDispatchService, PublishingStaleTargetSweeper],
 })
 export class PublishingModule {}

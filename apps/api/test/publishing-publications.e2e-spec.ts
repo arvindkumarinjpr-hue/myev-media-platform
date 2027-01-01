@@ -253,6 +253,20 @@ describe("Publishing publications + reconciliation (e2e)", () => {
     expect(scheduledJob).not.toBeNull();
   });
 
+  it("audit remediation: rejects a scheduledFor in the past or a year or more ahead (400 PUBLISHING_SCHEDULE_INVALID), creating nothing", async () => {
+    const item = await createApprovedBlog("Invalid schedule fixture");
+    const before = await ctx.prisma.publication.count({ where: { workspaceId: ws.id } });
+    for (const scheduledFor of [new Date(Date.now() - 3_600_000), new Date(Date.now() + 366 * 86_400_000)]) {
+      const res = await request(ctx.app.getHttpServer())
+        .post(`/api/v1/workspaces/${ws.publicId}/publishing/publications`)
+        .set(auth())
+        .send({ contentItemPublicId: item.publicId, channelAccountPublicIds: [channelAccountId], scheduledFor: scheduledFor.toISOString() })
+        .expect(400);
+      expect(res.body.code).toBe("PUBLISHING_SCHEDULE_INVALID");
+    }
+    expect(await ctx.prisma.publication.count({ where: { workspaceId: ws.id } })).toBe(before);
+  });
+
   it("lists publications for this workspace, including the ones just created", async () => {
     const res = await request(ctx.app.getHttpServer()).get(`/api/v1/workspaces/${ws.publicId}/publishing/publications`).set(auth()).expect(200);
     expect(res.body.data.length).toBeGreaterThanOrEqual(2);

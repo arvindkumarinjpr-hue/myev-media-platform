@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
+import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import { assertOrdinaryRetryAllowed, assertPublicationTargetTransition } from "@myev/shared";
 import type { BackgroundJob, PublicationTarget } from "../../../generated/prisma";
 import { BackgroundJobsService } from "../background-jobs/background-jobs.service";
@@ -82,10 +82,22 @@ export class PublishingDispatchService {
         translatePublishingDomainError(error);
       }
 
-      const updated = await tx.publicationTarget.update({
-        where: { id: target.id },
+      // Audit remediation: status-guarded write. Under READ COMMITTED two
+      // concurrent retries could both read FAILED and both pass the guard
+      // above; an unconditional update then minted two generations and
+      // two execution jobs (a duplicate external post). Only the request
+      // whose conditional update actually matches may proceed.
+      const claimed = await tx.publicationTarget.updateMany({
+        where: { id: target.id, status: target.status },
         data: { status: "QUEUED", ...(target.status === "FAILED" ? { retryCount: { increment: 1 } } : {}) },
       });
+      if (claimed.count !== 1) {
+        throw new ConflictException({
+          code: PUBLISHING_ERRORS.PUBLISHING_TARGET_INVALID_TRANSITION,
+          message: "This publication target was changed by another request. Reload and try again.",
+        });
+      }
+      const updated = await tx.publicationTarget.findUniqueOrThrow({ where: { id: target.id } });
       await tx.publishAttempt.create({
         data: { publicationTargetId: target.id, fromStatus: target.status, toStatus: "QUEUED", detail: { trigger: "manual_dispatch" } },
       });

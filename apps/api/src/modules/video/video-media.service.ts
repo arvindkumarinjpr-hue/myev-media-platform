@@ -11,6 +11,7 @@ import { VIDEO_ERRORS } from "./video.errors";
 import { currentSceneIds, narrationText, scriptVersionHash } from "./video-media-hash";
 import { readPipelineState, writePipelineState } from "./video-pipeline-state";
 import type { AssetSceneRef, MediaStageStatus, VideoPipelineState } from "./video-pipeline.types";
+import { PENDING_MARKER_ABANDONED_REASON, isPendingMarker, isStalePendingMarker, newPendingMarker } from "./video-pending-marker";
 
 export interface VideoMediaActor {
   userPublicId: string;
@@ -145,12 +146,24 @@ export class VideoMediaService {
     const before = JSON.stringify({ a: state.assets, v: state.voice, s: state.subtitles, t: state.thumbnailImage });
     const assetsByGroup = await this.loadMediaAssets(workspaceId, item.id);
 
+    // Release claims whose submit never linked a real job (see
+    // video-pending-marker.ts) so the stage can be started again.
+    for (const scene of state.assets.scenes) {
+      if (isStalePendingMarker(scene.mediaJobPublicId)) {
+        scene.mediaJobPublicId = null;
+        scene.failureReason = PENDING_MARKER_ABANDONED_REASON;
+      }
+    }
+    if (isStalePendingMarker(state.voice.mediaJobPublicId)) state.voice = { ...state.voice, mediaJobPublicId: null, status: "FAILED", failureReason: PENDING_MARKER_ABANDONED_REASON };
+    if (isStalePendingMarker(state.subtitles.mediaJobPublicId)) state.subtitles = { ...state.subtitles, mediaJobPublicId: null, status: "FAILED", failureReason: PENDING_MARKER_ABANDONED_REASON };
+    if (isStalePendingMarker(state.thumbnailImage.mediaJobPublicId)) state.thumbnailImage = { ...state.thumbnailImage, mediaJobPublicId: null, status: "FAILED", failureReason: PENDING_MARKER_ABANDONED_REASON };
+
     const pendingJobIds = [
       ...state.assets.scenes.map((s) => s.mediaJobPublicId),
       state.voice.mediaJobPublicId,
       state.subtitles.mediaJobPublicId,
       state.thumbnailImage.mediaJobPublicId,
-    ].filter((id): id is string => !!id);
+    ].filter((id): id is string => !!id && !isPendingMarker(id));
     const jobs = await this.loadMediaJobs(workspaceId, item.id, pendingJobIds);
 
     this.reconcileAssets(state, assetsByGroup, jobs);
@@ -420,7 +433,7 @@ export class VideoMediaService {
       // Claim: mark this scene as generating (placeholder job id set in phase 3).
       const target = reconciled.assets.scenes.find((s) => s.sceneId === sceneId);
       if (target) {
-        target.mediaJobPublicId = "pending";
+        target.mediaJobPublicId = newPendingMarker();
         target.failureReason = null;
       }
       reconciled.assets.status = "RUNNING";
@@ -528,7 +541,7 @@ export class VideoMediaService {
         ...reconciled.voice,
         status: "RUNNING",
         voiceProfileId,
-        mediaJobPublicId: "pending",
+        mediaJobPublicId: newPendingMarker(),
         failureReason: null,
         audioAssetPublicId: null,
         wordTimingObjectKey: null,
@@ -584,7 +597,7 @@ export class VideoMediaService {
       reconciled.subtitles = {
         ...reconciled.subtitles,
         status: "RUNNING",
-        mediaJobPublicId: "pending",
+        mediaJobPublicId: newPendingMarker(),
         failureReason: null,
         srtAssetPublicId: null,
         vttAssetPublicId: null,
@@ -671,7 +684,7 @@ export class VideoMediaService {
         .filter(Boolean)
         .join("\n");
       const existingGroup = reconciled.thumbnailImage.imageAssetGroupId;
-      reconciled.thumbnailImage = { ...reconciled.thumbnailImage, status: "RUNNING", mediaJobPublicId: "pending", failureReason: null };
+      reconciled.thumbnailImage = { ...reconciled.thumbnailImage, status: "RUNNING", mediaJobPublicId: newPendingMarker(), failureReason: null };
       await this.persist(tx, item, reconciled, actor, ctx, { "videoPipeline.thumbnailImage.status": "RUNNING" });
       return { prompt: composed, aspect: this.thumbnailAspectFor(platform), conceptIndex: idx, existingGroup };
     });
