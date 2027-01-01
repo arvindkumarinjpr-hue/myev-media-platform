@@ -46,6 +46,9 @@ export class JobLifecycleConflictError extends Error {
 
 const BASE_BACKOFF_MS = 30_000;
 const MAX_BACKOFF_MS = 600_000;
+/** How many times an undelivered QUEUED row is re-added to its queue before it is dead-lettered instead — see recoverUndeliveredQueuedJob. */
+const MAX_QUEUED_REQUEUES = 3;
+export const QUEUED_ORPHAN_ERROR_CODE = "QUEUE_DELIVERY_LOST";
 
 /**
  * Owns one BullMQ Worker per queue this process is assigned to
@@ -201,6 +204,13 @@ export class BullMqWorkerManager implements OnApplicationBootstrap, OnApplicatio
       throw new Error(`job payload for "${jobType}" failed validation: ${validationErrors.map((e) => e.toString()).join("; ")}`);
     }
 
+    // Audit remediation: one AbortController per execution, aborted when
+    // the engine-side timeout below fires. Without it a timed-out handler
+    // had no way to learn it had been abandoned and kept uploading /
+    // rendering while the retry this method schedules started the same
+    // work again.
+    const abortController = new AbortController();
+
     const context: ProcessorContext = {
       jobId: backgroundJobId,
       correlationId: started.correlationId,
@@ -209,23 +219,32 @@ export class BullMqWorkerManager implements OnApplicationBootstrap, OnApplicatio
         const current = await this.prisma.backgroundJob.findUnique({ where: { id: backgroundJobId }, select: { cancellationRequestedAt: true } });
         return current?.cancellationRequestedAt != null;
       },
+      signal: abortController.signal,
     };
 
     this.logger.info(logContext, "job execution started");
 
     // Promise.race gives an engine-side timeout without touching
-    // ProcessorHandler's frozen signature (no AbortSignal parameter) —
-    // it does NOT cancel the losing promise (a JS/Node limitation), so a
-    // handler that ignores this outcome keeps running in the background.
-    // The permanent .catch() below exists solely to prevent an unhandled-
-    // rejection warning if that background execution later rejects on its
-    // own after we've already recorded the timeout outcome.
+    // ProcessorHandler's frozen signature — it does NOT cancel the losing
+    // promise (a JS/Node limitation). `context.signal` is how the handler
+    // is told: it is aborted in the same tick the timeout rejects, and a
+    // handler doing long external work must stop when it fires. A handler
+    // that still ignores it keeps running in the background, which is why
+    // every domain terminal write must also be fenced on its own
+    // execution. The permanent .catch() below exists solely to prevent an
+    // unhandled-rejection warning when that abandoned execution later
+    // rejects (typically with the abort itself) after the timeout outcome
+    // has already been recorded.
     const handlerPromise = handler(payload, context);
     handlerPromise.catch(() => undefined);
 
     let timer!: ReturnType<typeof setTimeout>;
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new ProcessorTimeoutError(manifest.timeout)), manifest.timeout);
+      timer = setTimeout(() => {
+        const timeoutError = new ProcessorTimeoutError(manifest.timeout);
+        abortController.abort(timeoutError);
+        reject(timeoutError);
+      }, manifest.timeout);
     });
 
     try {
@@ -511,6 +530,81 @@ export class BullMqWorkerManager implements OnApplicationBootstrap, OnApplicatio
       this.logger.error({ jobId: backgroundJobId, status }, "terminal transition conflict — row was no longer RUNNING at write time");
       throw new JobLifecycleConflictError(backgroundJobId, `row was no longer RUNNING when transitioning to ${status}`);
     }
+  }
+
+  /**
+   * Audit remediation — the QUEUED half of reconciliation (the RUNNING
+   * half is scheduleRetryOrDeadLetter above). Every enqueue path in this
+   * system commits the `background_jobs` row first and adds the BullMQ job
+   * second, with no outbox between them: a process crash (or an add that
+   * fails after a compensating write also failed) in that window leaves a
+   * row that says QUEUED forever with nothing in Redis that will ever
+   * deliver it. BackgroundJobReconciliationManager calls this for a row
+   * that has been QUEUED, untouched, for longer than its threshold.
+   *
+   * Lives here, not in the reconciler, because this class owns the
+   * row <-> BullMQ-job-id convention it has to check:
+   *   - `<id>`                 the original dispatch / a manual retry
+   *   - `<id>#retry<attempts>` the automatic retry scheduleRetry adds
+   *   - `<id>#requeue<n>`      a previous recovery by this method
+   * If ANY of them is still pending in Redis (waiting, delayed, active —
+   * i.e. not finished, not missing) the row is healthy: it is merely
+   * waiting its turn or its backoff, and is left alone. Only when none is
+   * does this re-add the job under the next `#requeue<n>` id.
+   *
+   * Safe to race (two reconcilers, or a reconciler against a slow but
+   * legitimate add): the re-add is idempotent on its deterministic job id,
+   * and process()'s own `status = QUEUED` pickup guard turns any duplicate
+   * delivery into a no-op. After MAX_QUEUED_REQUEUES recoveries that still
+   * did not lead to a pickup the row is dead-lettered with a curated code
+   * instead of being re-added forever, so it is always either delivered or
+   * visibly FAILED — never silently waiting.
+   */
+  async recoverUndeliveredQueuedJob(job: BackgroundJob): Promise<"pending" | "requeued" | "dead-lettered" | "conflict"> {
+    const requeues = await this.prisma.backgroundJobHistory.count({ where: { backgroundJobId: job.id, fromStatus: "QUEUED", toStatus: "QUEUED" } });
+
+    const queue = this.getQueue(job.queueName);
+    const candidateIds = [job.id, ...(job.attempts > 0 ? [`${job.id}#retry${job.attempts}`] : []), ...(requeues > 0 ? [`${job.id}#requeue${requeues - 1}`] : [])];
+    for (const candidateId of candidateIds) {
+      const existing = await queue.getJob(candidateId);
+      if (!existing) continue;
+      const state = await existing.getState();
+      if (state !== "completed" && state !== "failed" && state !== "unknown") return "pending";
+    }
+
+    if (requeues >= MAX_QUEUED_REQUEUES) {
+      const now = new Date();
+      const deadLettered = await this.prisma.$transaction(async (tx) => {
+        const result = await tx.backgroundJob.updateMany({
+          where: { id: job.id, status: "QUEUED", attempts: job.attempts },
+          data: { status: "FAILED", failedAt: now, deadLetteredAt: now, errorCode: QUEUED_ORPHAN_ERROR_CODE, errorMessageSafe: "The job could not be delivered to the queue. It is safe to run it again." },
+        });
+        if (result.count === 0) return false;
+        await tx.backgroundJobHistory.create({ data: { backgroundJobId: job.id, fromStatus: "QUEUED", toStatus: "FAILED", detail: { errorCode: QUEUED_ORPHAN_ERROR_CODE, deadLettered: true } } });
+        return true;
+      });
+      return deadLettered ? "dead-lettered" : "conflict";
+    }
+
+    // Recorded (and `updatedAt` bumped, which restarts the reconciler's
+    // own age threshold for this row) BEFORE the add, mirroring every
+    // other row-then-queue write here: if the add below fails, the next
+    // pass sees one more recorded requeue and uses the next job id.
+    const recorded = await this.prisma.$transaction(async (tx) => {
+      const result = await tx.backgroundJob.updateMany({ where: { id: job.id, status: "QUEUED", attempts: job.attempts }, data: { updatedAt: new Date() } });
+      if (result.count === 0) return false;
+      await tx.backgroundJobHistory.create({ data: { backgroundJobId: job.id, fromStatus: "QUEUED", toStatus: "QUEUED", detail: { reason: "undelivered_queue_job_requeued", requeue: requeues + 1 } } });
+      return true;
+    });
+    if (!recorded) return "conflict";
+
+    await queue.add(job.jobType, job.payloadMetadata as object, {
+      jobId: `${job.id}#requeue${requeues}`,
+      attempts: 1,
+      removeOnComplete: { age: 3_600 },
+      removeOnFail: { age: 86_400 },
+    });
+    return "requeued";
   }
 
   /**

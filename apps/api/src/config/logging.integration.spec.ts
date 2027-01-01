@@ -4,7 +4,7 @@ import { LoggerModule } from "nestjs-pino";
 import type { Response } from "express";
 import { Res } from "@nestjs/common";
 import request from "supertest";
-import { LOG_REDACT_CENSOR, logRedactOptions } from "./logging";
+import { LOG_REDACT_CENSOR, logRedactOptions, serializeRequestForLog } from "./logging";
 
 /**
  * Module 6 Phase 6.5-A — a real HTTP round-trip through nestjs-pino /
@@ -37,7 +37,7 @@ describe("API log redaction (integration)", () => {
       imports: [
         LoggerModule.forRoot({
           pinoHttp: [
-            { level: "info", customProps: () => ({ service: "myev-api" }), redact: logRedactOptions() },
+            { level: "info", customProps: () => ({ service: "myev-api" }), redact: logRedactOptions(), serializers: { req: serializeRequestForLog } },
             stream as never,
           ],
         }),
@@ -78,5 +78,26 @@ describe("API log redaction (integration)", () => {
     const res = completed!.res as { statusCode: number; headers: Record<string, unknown> };
     expect(res.statusCode).toBe(200);
     expect(res.headers["set-cookie"]).toBe(LOG_REDACT_CENSOR);
+  });
+
+  it("does not leak OAuth callback query values (code / state / discoveryToken) in the logged url or query, but keeps the path and non-secret parameters", async () => {
+    logLines.length = 0;
+    const CODE = "oauth-code-4f3e2d1c";
+    const STATE = "oauth-state-a1b2c3d4";
+    const DISCOVERY = "discovery-token-9z8y7x";
+    await request(app.getHttpServer()).get(`/auth-echo?code=${CODE}&state=${STATE}&discoveryToken=${DISCOVERY}&channel=youtube`).expect(200);
+
+    const whole = JSON.stringify(logLines);
+    expect(logLines.length).toBeGreaterThan(0);
+    expect(whole).not.toContain(CODE);
+    expect(whole).not.toContain(STATE);
+    expect(whole).not.toContain(DISCOVERY);
+
+    const completed = logLines.find((l) => (l.res as { statusCode?: number } | undefined)?.statusCode === 200);
+    const req = completed!.req as { url: string; query?: Record<string, unknown> };
+    expect(req.url).toBe(`/auth-echo?code=${LOG_REDACT_CENSOR}&state=${LOG_REDACT_CENSOR}&discoveryToken=${LOG_REDACT_CENSOR}&channel=youtube`);
+    if (req.query) {
+      expect(req.query).toEqual({ code: LOG_REDACT_CENSOR, state: LOG_REDACT_CENSOR, discoveryToken: LOG_REDACT_CENSOR, channel: "youtube" });
+    }
   });
 });

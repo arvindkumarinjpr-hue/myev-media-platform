@@ -136,4 +136,90 @@ describe("CreateTopicClusterForm", () => {
       contentSeriesId: "series-9",
     });
   });
+
+
+  describe("audit remediation — retrying after a failed create", () => {
+    function seriesPosts() {
+      return (global.fetch as jest.Mock).mock.calls.filter((c) => String(c[0]).endsWith("/content-series") && (c[1] as RequestInit)?.method === "POST");
+    }
+    function clusterPosts() {
+      return (global.fetch as jest.Mock).mock.calls.filter((c) => String(c[0]).endsWith("/topic-clusters") && (c[1] as RequestInit)?.method === "POST");
+    }
+
+    async function walkToReviewWithNewSeries(name: string) {
+      render(<CreateTopicClusterForm workspaceId="ws-1" />);
+      await screen.findByText("Select a Research run");
+      await userEvent.click(screen.getByRole("radio", { name: /EV battery swap stations/ }));
+      await userEvent.click(screen.getByRole("button", { name: "Next" }));
+      await userEvent.click(screen.getByRole("radio", { name: /EV battery swap/ }));
+      await userEvent.click(screen.getByRole("button", { name: "Next" }));
+      await userEvent.click(screen.getByRole("radio", { name: /Create a new series/ }));
+      await userEvent.type(screen.getByLabelText("New series name"), name);
+      await userEvent.click(screen.getByRole("button", { name: "Next" }));
+      await screen.findByText("Review and create");
+    }
+
+    function mockBackendWithFailingCluster() {
+      let seriesCount = 0;
+      let clusterAttempts = 0;
+      jest.spyOn(global, "fetch").mockImplementation((input, init) => {
+        const url = String(input);
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.includes("/research")) return Promise.resolve(mockResponse({ data: [COMPLETED_RESEARCH] }));
+        if (url.includes("/knowledge-packs")) return Promise.resolve(mockResponse({ data: [] }));
+        if (url.includes("/content-series")) {
+          if (method !== "POST") return Promise.resolve(mockResponse({ data: [] }));
+          seriesCount += 1;
+          return Promise.resolve(mockResponse({ data: { publicId: `series-${seriesCount}`, projectId: null, name: "x", createdAt: "", updatedAt: "" } }, 201));
+        }
+        if (url.includes("/topic-clusters") && method === "POST") {
+          clusterAttempts += 1;
+          return Promise.resolve(
+            clusterAttempts === 1 ? mockResponse({ code: "INTERNAL_ERROR", message: "Could not create the cluster." }, 500) : mockResponse({ data: { publicId: "tc-new" } }, 201),
+          );
+        }
+        return Promise.resolve(mockResponse({ data: [] }));
+      });
+    }
+
+    it("REGRESSION: reuses the series made by the first attempt instead of creating a duplicate", async () => {
+      mockBackendWithFailingCluster();
+      await walkToReviewWithNewSeries("Battery basics");
+
+      await userEvent.click(screen.getByRole("button", { name: "Create Topic Cluster" }));
+      expect(await screen.findByText("Could not create the cluster.")).toBeInTheDocument();
+      expect(seriesPosts()).toHaveLength(1);
+      expect(push).not.toHaveBeenCalled();
+
+      await userEvent.click(screen.getByRole("button", { name: "Create Topic Cluster" }));
+      await waitFor(() => expect(push).toHaveBeenCalledWith("/workspaces/ws-1/topic-clusters/tc-new"));
+
+      expect(seriesPosts()).toHaveLength(1);
+      const attempts = clusterPosts().map((c) => JSON.parse((c[1] as RequestInit).body as string));
+      expect(attempts).toHaveLength(2);
+      expect(attempts[0].contentSeriesId).toBe("series-1");
+      expect(attempts[1].contentSeriesId).toBe("series-1");
+    });
+
+    it("creates a new series when the name was changed between attempts", async () => {
+      mockBackendWithFailingCluster();
+      await walkToReviewWithNewSeries("Battery basics");
+
+      await userEvent.click(screen.getByRole("button", { name: "Create Topic Cluster" }));
+      expect(await screen.findByText("Could not create the cluster.")).toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole("button", { name: "Back" }));
+      const nameBox = screen.getByLabelText("New series name");
+      await userEvent.clear(nameBox);
+      await userEvent.type(nameBox, "Charging basics");
+      await userEvent.click(screen.getByRole("button", { name: "Next" }));
+      await userEvent.click(screen.getByRole("button", { name: "Create Topic Cluster" }));
+      await waitFor(() => expect(push).toHaveBeenCalled());
+
+      const names = seriesPosts().map((c) => JSON.parse((c[1] as RequestInit).body as string).name);
+      expect(names).toEqual(["Battery basics", "Charging basics"]);
+      const attempts = clusterPosts().map((c) => JSON.parse((c[1] as RequestInit).body as string));
+      expect(attempts[1].contentSeriesId).toBe("series-2");
+    });
+  });
 });

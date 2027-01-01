@@ -18,6 +18,14 @@ updates:
       - "/apps/render-worker"
     schedule:
       interval: weekly
+  # Image tags in docker/docker-compose.yml (postgres, redis, mailpit, the
+  # backup image). The `docker` entry above only reads Dockerfiles.
+  - package-ecosystem: docker-compose
+    directory: "/docker"
+    schedule:
+      interval: weekly
+  # Also keeps the SHA-pinned actions in .github/workflows (and their
+  # trailing version comments) up to date.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

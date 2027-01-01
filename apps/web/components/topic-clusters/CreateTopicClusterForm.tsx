@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { researchApi } from "../../lib/api/research";
 import { knowledgePacksApi } from "../../lib/api/knowledge-packs";
@@ -51,6 +51,9 @@ export function CreateTopicClusterForm({ workspaceId }: { workspaceId: string })
   const [newSeriesName, setNewSeriesName] = useState("");
   const [pending, setPending] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  // The content series this form has already created, if an attempt got
+  // that far — see handleCreate.
+  const createdSeries = useRef<{ name: string; publicId: string } | null>(null);
 
   useEffect(() => {
     researchApi
@@ -89,7 +92,17 @@ export function CreateTopicClusterForm({ workspaceId }: { workspaceId: string })
     try {
       let contentSeriesId: string | undefined;
       if (seriesSelection === NEW_SERIES && newSeriesName.trim()) {
-        contentSeriesId = (await contentSeriesApi.create(workspaceId, { name: newSeriesName.trim() })).publicId;
+        // Audit remediation: this is two calls — create the series, then
+        // the cluster — and only the second can be retried from here. If
+        // the cluster call failed, every press of "Create" made another
+        // series with the same name. The series made by an earlier attempt
+        // is remembered and reused for as long as its name is unchanged.
+        const name = newSeriesName.trim();
+        if (createdSeries.current?.name !== name) {
+          const created = await contentSeriesApi.create(workspaceId, { name });
+          createdSeries.current = { name, publicId: created.publicId };
+        }
+        contentSeriesId = createdSeries.current.publicId;
       } else if (seriesSelection && seriesSelection !== NEW_SERIES) {
         contentSeriesId = seriesSelection;
       }

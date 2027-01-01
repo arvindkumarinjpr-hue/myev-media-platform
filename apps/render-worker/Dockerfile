@@ -55,8 +55,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       fonts-liberation fontconfig \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /repo/apps/render-worker
+# Audit remediation: run the smoke as the same unprivileged user, with the
+# same writable paths, as the runtime stage below — otherwise this proves
+# Chrome renders as root and says nothing about the image that ships.
+# `jest` is invoked directly (this is exactly what `pnpm smoke:remotion`
+# runs): corepack's pnpm was prepared for root only.
+RUN mkdir -p node_modules/.remotion node_modules/.cache && \
+    chown -R node:node node_modules/.remotion node_modules/.cache
+USER node
 RUN node -e "require('@remotion/renderer').ensureBrowser()"
-RUN pnpm smoke:remotion
+RUN node_modules/.bin/jest --config test/jest-smoke.config.js --forceExit
 
 # ---- deploy: pruned production tree ----
 FROM build AS deploy
@@ -102,6 +110,25 @@ RUN nested_nm="$(find ./node_modules/.pnpm -maxdepth 2 -type d -name node_module
 ENV NODE_ENV=production
 ENV RENDER_ENGINE=remotion
 ENV REMOTION_ENTRY=/repo/apps/render-worker/src/render/remotion/index.tsx
+
+# Audit remediation: do not run as root (this was the last image that did,
+# and the one running a headless browser). Everything above stays
+# root-owned and read-only to `node`; only the three paths the renderer
+# writes to at runtime are handed over:
+#   - node_modules/.remotion  Chrome Headless Shell download (below);
+#   - node_modules/.cache     @remotion/bundler's webpack cache;
+#   - /tmp/myev-render        per-job render temp dirs (RenderTempDir's
+#                             default, os.tmpdir()/myev-render). A deploy
+#                             that sets RENDER_TEMP_DIR must make that path
+#                             writable for uid 1000 itself.
+# The bundle output and Chrome's own profile/scratch files go to /tmp and
+# /home/node, both already writable. No sandbox change is needed: Remotion
+# always launches Chrome with --no-sandbox, so it never needed root.
+# The dirs are created empty and chowned BEFORE the download so the ~200MB
+# browser is written once, by `node`, rather than copied by a later chown.
+RUN mkdir -p node_modules/.remotion node_modules/.cache /tmp/myev-render && \
+    chown node:node node_modules/.remotion node_modules/.cache /tmp/myev-render
+USER node
 
 # Pre-download Chrome Headless Shell into the image so the first render
 # doesn't pay the download cost (and a locked-down runtime with no egress

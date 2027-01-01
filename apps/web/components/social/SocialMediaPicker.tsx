@@ -47,6 +47,7 @@ export function SocialMediaPicker({
   onSelect,
   onDetach,
   busy,
+  disabled = false,
 }: {
   workspaceId: string;
   sourceContentItemPublicId: string;
@@ -57,6 +58,8 @@ export function SocialMediaPicker({
   onSelect: (mediaAssetPublicId: string) => void;
   onDetach: () => void;
   busy: boolean;
+  /** Another action on this post is in flight — no media change may be started meanwhile. */
+  disabled?: boolean;
 }) {
   const { permissions } = useSession();
   const [candidates, setCandidates] = useState<Candidate[]>([]);
@@ -118,7 +121,7 @@ export function SocialMediaPicker({
             {currentMedia.assetType} · {currentMedia.status}
           </Badge>
           {editable && (
-            <Button size="sm" variant="secondary" loading={busy} onClick={onDetach}>
+            <Button size="sm" variant="secondary" loading={busy} disabled={disabled} onClick={onDetach}>
               Detach media
             </Button>
           )}
@@ -138,7 +141,7 @@ export function SocialMediaPicker({
             <div key={c.key} className={styles.candidateRow}>
               <MediaPreview workspaceId={workspaceId} assetPublicId={c.mediaAssetPublicId} kind={c.kind} alt={c.label} className={styles.candidatePreview} />
               <span>{c.label}</span>
-              <Button size="sm" loading={busy} onClick={() => onSelect(c.mediaAssetPublicId)}>
+              <Button size="sm" loading={busy} disabled={disabled} onClick={() => onSelect(c.mediaAssetPublicId)}>
                 Use this
               </Button>
             </div>

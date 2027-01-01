@@ -4,8 +4,9 @@ import { ConfigService } from "@nestjs/config";
 import { ValidationPipe, type INestApplication } from "@nestjs/common";
 import { Logger } from "nestjs-pino";
 import cookieParser from "cookie-parser";
-import { assertProductionSecrets, type ShutdownOutcomeTracker } from "@myev/shared";
+import { assertProductionSecrets, findProductionConfigWarnings, type ShutdownOutcomeTracker } from "@myev/shared";
 import { AppModule } from "./app.module";
+import { mountBullBoard, type BullBoardHandle } from "./bull-board";
 import type { AppConfig } from "./config/configuration";
 import { SHUTDOWN_TRACKER } from "./shutdown/shutdown.module";
 
@@ -21,6 +22,11 @@ async function bootstrap(): Promise<void> {
   // Audit remediation: fail fast (before anything listens) on missing or
   // placeholder secrets in production — see production-secrets.ts.
   assertProductionSecrets(process.env, ["jwt", "credentialEncryptionKey", "database", "storage"]);
+  // Non-fatal: weak-but-present production settings are logged, never
+  // thrown, so this can never stop an existing deployment from booting.
+  for (const warning of findProductionConfigWarnings(process.env, ["credentialEncryptionKey", "database", "storage", "email", "redis"])) {
+    console.warn(JSON.stringify({ event: "PRODUCTION_CONFIG_WARNING", service: "myev-api", warning }));
+  }
   const shutdownSignals: NodeJS.Signals[] = ["SIGTERM", "SIGINT"];
   let shuttingDown = false;
   // Must stay `let`, pre-declared as undefined, NOT folded into a single
@@ -36,6 +42,11 @@ async function bootstrap(): Promise<void> {
   let app: INestApplication | undefined;
   // eslint-disable-next-line prefer-const
   let shutdownTracker: ShutdownOutcomeTracker | undefined;
+  // The operator queue dashboard's own Redis handles (see bull-board.ts).
+  // Undefined unless it was actually mounted. `let` for the same reason
+  // as `app` above: runShutdown closes over it before it is assigned.
+  // eslint-disable-next-line prefer-const
+  let bullBoard: BullBoardHandle | undefined;
   let earlySignal: NodeJS.Signals | undefined;
 
   // DEFECT-1F-001: previously absent entirely — without any signal
@@ -61,6 +72,11 @@ async function bootstrap(): Promise<void> {
     shuttingDown = true;
     // DEFECT-1F-001 final correction — see apps/worker/src/main.ts's
     // identical, more detailed comment for the full rationale.
+    //
+    // The queue dashboard lives outside Nest's DI, so no lifecycle hook
+    // closes it: close it here and feed the outcome into the same tracker
+    // the hooks use. close() is bounded and never rejects.
+    if (bullBoard) tracker.record("BullBoard", await bullBoard.close());
     try {
       await nestApp.close();
     } catch (error) {
@@ -132,6 +148,18 @@ async function bootstrap(): Promise<void> {
   shutdownTracker = resolvedApp.get<ShutdownOutcomeTracker>(SHUTDOWN_TRACKER);
 
   const config = resolvedApp.get(ConfigService<AppConfig, true>);
+  // Operator queue dashboard — off unless BULL_BOARD_ENABLED=true, Basic
+  // auth, read-only (see bull-board.ts). Mounted AFTER the security-headers
+  // middleware above so its own, path-scoped CSP replaces `default-src
+  // 'none'` for /ops/queues only, and before listen() so it is never
+  // reachable half-configured. A bad configuration logs one error and
+  // leaves it unmounted; it never stops the API from starting.
+  bullBoard = mountBullBoard(resolvedApp, {
+    env: process.env,
+    redisUrl: config.get("redisUrl", { infer: true }),
+    redisShutdownDeadlineMs: config.get("redisShutdownDeadlineMs", { infer: true }),
+    logger: resolvedApp.get(Logger),
+  });
   const port = config.get("port", { infer: true });
 
   await resolvedApp.listen(port);

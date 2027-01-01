@@ -1,10 +1,21 @@
 import { randomUUID } from "crypto";
 import { Injectable, Logger } from "@nestjs/common";
-import { assertPublicationTargetTransition, PublishingDomainError } from "@myev/shared";
+import { PUBLISHING_EXECUTE_V1_MANIFEST } from "@myev/shared";
 import { PrismaService } from "@myev/worker-core";
 import type { Prisma } from "../../../api/generated/prisma";
 import { isExpectedIdempotencyViolation } from "../scheduler/idempotency-violation";
 import { PublishingDispatchQueueService } from "./publishing-dispatch-queue.service";
+
+/**
+ * The idempotency key of the `publishing.execute.v1` BackgroundJob for one
+ * attempt generation of a target. apps/api's PublishingDispatchService
+ * builds the identical string for a manual dispatch — the two processes
+ * cannot share code across the API/worker boundary, so keep them in step.
+ * PublishingStaleTargetSweeper uses it to find a QUEUED target's job.
+ */
+export function publishingExecuteIdempotencyKey(targetPublicId: string, generation: number): string {
+  return `publishing:target:${targetPublicId}:generation:${generation}`;
+}
 
 export interface PublishingDispatchOutcome {
   /** True only on a genuine new dispatch; false for an already-dispatched replay or an illegal/terminal target (both safe no-ops, never thrown). */
@@ -18,8 +29,9 @@ export interface PublishingDispatchOutcome {
  * transition a due SCHEDULED PublicationTarget to QUEUED and enqueue its
  * `publishing.execute.v1` execution job — mirroring that method's exact
  * shape (idempotency-key check, transactional row + BackgroundJob +
- * BackgroundJobHistory creation, then BullMQ dispatch with the same
- * compensating-write-on-failure pattern) rather than re-deriving it.
+ * BackgroundJobHistory creation, then BullMQ dispatch) rather than
+ * re-deriving it — except that a failed BullMQ add is left for
+ * reconciliation instead of compensated to FAILED (see the catch below).
  *
  * Never calls a provider (Part S) — this class's only side effects are
  * the PublicationTarget transition and the new BackgroundJob it creates.
@@ -39,47 +51,45 @@ export class PublishingDispatchService {
     const workspaceId = workspace.id;
 
     const target = await this.prisma.publicationTarget.findFirst({ where: { workspaceId, publicId: targetPublicId } });
-    if (!target) return { dispatched: false };
 
-    // Audit remediation: a publication's schedule is ONE-OFF, but its
-    // cron expression (minute hour day month *) has no year, so the
-    // ScheduledJob row would otherwise fire again on the same date every
-    // following year — re-queueing a FAILED target, or burning a tick on
-    // a finished one. PublishingPersistenceService's own doc comment
-    // always claimed this handler disables the row; it never did. Disable
-    // it here, on every invocation (first dispatch, replay, or a
-    // terminal/cancelled target alike) — this handler running at all
-    // means the one occurrence has fired.
-    await this.prisma.scheduledJob.updateMany({
-      where: { workspaceId, jobType: "publishing.dispatch.v1", enabled: true, payloadMetadata: { path: ["publicationTargetPublicId"], equals: target.publicId } },
-      data: { enabled: false },
-    });
-
-    // Illegal/terminal source status (already dispatched, cancelled,
-    // etc.) is a safe no-op, never an error — a redelivered or
-    // duplicate-tick-originated dispatch job for an already-QUEUED
-    // target must not fail the job, just decline to act again.
-    try {
-      assertPublicationTargetTransition(target.status, "QUEUED");
-    } catch (err) {
-      if (err instanceof PublishingDomainError) return { dispatched: false };
-      throw err;
+    // A publication's schedule is ONE-OFF, but its cron expression
+    // (minute hour day month *) has no year, so the ScheduledJob row
+    // fires again on the same date every following year unless it is
+    // disabled.
+    //
+    // Audit remediation: this used to disable the row unconditionally as
+    // the first write of this handler — BEFORE the claim below. A
+    // database error between the two then left a target SCHEDULED with
+    // its only trigger switched off (the scheduler had already advanced
+    // `nextRunAt` a year ahead as well). The row is now disabled only
+    // (a) in the SAME transaction that moves the target to QUEUED, or
+    // (b) when there is provably nothing left for it to fire: the target
+    // is gone, or is no longer SCHEDULED.
+    //
+    // Only a SCHEDULED target is dispatched here. FAILED -> QUEUED is a
+    // legal transition too, but that is a retry — a human's decision
+    // (and subject to the reconciliation guard), never something a
+    // leftover schedule may do a year later.
+    if (!target || target.status !== "SCHEDULED") {
+      await this.disableSchedule(this.prisma, workspaceId, targetPublicId);
+      return { dispatched: false };
     }
 
     // Generation-N idempotency key derived from the target's own
     // retryCount (Part R) — stable across a redelivered dispatch attempt
     // for the exact same generation, distinct from the NEXT retry's key.
-    const idempotencyKey = `publishing:target:${target.publicId}:generation:${target.retryCount}`;
+    const idempotencyKey = publishingExecuteIdempotencyKey(target.publicId, target.retryCount);
     const payload = { workspacePublicId, publicationTargetPublicId: target.publicId };
 
     let jobRow: { id: string } | null = null;
     let replay = false;
     try {
       jobRow = await this.prisma.$transaction(async (tx) => {
-        const claimed = await tx.publicationTarget.updateMany({ where: { id: target.id, status: target.status }, data: { status: "QUEUED" } });
+        const claimed = await tx.publicationTarget.updateMany({ where: { id: target.id, status: "SCHEDULED", retryCount: target.retryCount }, data: { status: "QUEUED" } });
         if (claimed.count !== 1) return null;
+        await this.disableSchedule(tx, workspaceId, target.publicId);
         await tx.publishAttempt.create({
-          data: { publicationTargetId: target.id, fromStatus: target.status, toStatus: "QUEUED", detail: { trigger: "scheduled_dispatch" } as Prisma.InputJsonValue },
+          data: { publicationTargetId: target.id, fromStatus: "SCHEDULED", toStatus: "QUEUED", detail: { trigger: "scheduled_dispatch" } as Prisma.InputJsonValue },
         });
         const created = await tx.backgroundJob.create({
           data: {
@@ -87,7 +97,7 @@ export class PublishingDispatchService {
             jobType: "publishing.execute.v1",
             queueName: "PUBLISHING",
             payloadMetadata: payload as unknown as Prisma.InputJsonValue,
-            maxAttempts: 3,
+            maxAttempts: PUBLISHING_EXECUTE_V1_MANIFEST.defaultRetryPolicy?.maxAttempts ?? 1,
             idempotencyKey,
             correlationId: randomUUID(),
           },
@@ -108,17 +118,27 @@ export class PublishingDispatchService {
     try {
       await this.dispatchQueue.add("publishing.execute.v1", jobRow.id, payload);
     } catch (dispatchError) {
-      // Known, documented limitation, matching BackgroundJobsService.enqueue()'s
-      // and SchedulerTickManager.dispatchOccurrence()'s own accepted
-      // trade-off exactly: best-effort compensation, not a full
-      // transactional-outbox guarantee.
-      this.logger.error({ err: dispatchError, jobId: jobRow.id }, "publishing dispatch failed after Postgres commit — compensating to failed");
-      await this.prisma.backgroundJob
-        .update({ where: { id: jobRow.id }, data: { status: "FAILED", failedAt: new Date(), errorCode: "ENQUEUE_DISPATCH_FAILED", errorMessageSafe: "Failed to dispatch job to the queue." } })
-        .catch(() => undefined);
-      throw dispatchError;
+      // Audit remediation: the claim above is committed — the target is
+      // QUEUED and its execution job row exists. This used to mark that
+      // job FAILED and rethrow, which left the target QUEUED forever
+      // behind a dead job (QUEUED can be cancelled but not retried), and
+      // failed this dispatch job although its real work was done.
+      // Deliberately NOT compensated now: the row stays QUEUED, which is
+      // exactly the state BackgroundJobReconciliationManager's
+      // undelivered-QUEUED sweep re-adds to the queue (and dead-letters,
+      // visibly, if it still cannot be delivered — at which point
+      // PublishingStaleTargetSweeper moves the target to FAILED). The
+      // handoff is complete from this handler's point of view.
+      this.logger.error({ err: dispatchError, jobId: jobRow.id, publicationTargetPublicId: target.publicId }, "publishing.execute.v1 could not be added to the queue after the dispatch commit — left QUEUED for reconciliation to re-add");
     }
 
     return { dispatched: true };
+  }
+
+  private async disableSchedule(db: Pick<Prisma.TransactionClient, "scheduledJob">, workspaceId: string, targetPublicId: string): Promise<void> {
+    await db.scheduledJob.updateMany({
+      where: { workspaceId, jobType: "publishing.dispatch.v1", enabled: true, payloadMetadata: { path: ["publicationTargetPublicId"], equals: targetPublicId } },
+      data: { enabled: false },
+    });
   }
 }

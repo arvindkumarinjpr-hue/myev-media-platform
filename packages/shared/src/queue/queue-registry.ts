@@ -10,6 +10,17 @@ export interface ProcessorContext {
   correlationId: string;
   attempt: number;
   isCancelled(): Promise<boolean>;
+  /**
+   * Audit remediation — aborted by the engine when this execution's own
+   * manifest timeout fires (BullMqWorkerManager). The engine's timeout is
+   * a Promise.race, which cannot stop the losing handler: a handler that
+   * ignores this signal keeps running after the job has already been
+   * recorded TIMED_OUT/rescheduled, overlapping the retry. Long-running
+   * handlers (uploads, renders) must stop their external work when it
+   * aborts. Optional only so hand-built contexts in tests stay valid;
+   * the engine always supplies it.
+   */
+  signal?: AbortSignal;
 }
 
 export type ProcessorHandler<TPayload = unknown, TResult = unknown> = (payload: TPayload, context: ProcessorContext) => Promise<TResult>;

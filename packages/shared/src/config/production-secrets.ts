@@ -68,3 +68,74 @@ export function assertProductionSecrets(
     throw new Error(`Refusing to start in production with insecure configuration:\n - ${problems.join("\n - ")}`);
   }
 }
+
+/**
+ * Audit remediation (re-audit) — NON-FATAL production configuration
+ * warnings.
+ *
+ * The fatal check above is deliberately narrow, and it has gaps: the
+ * DATABASE_URL and STORAGE_* keys only have to be non-empty (so the
+ * credentials published in docker/docker-compose.yml pass), an unset
+ * PUBLISHING_CREDENTIAL_ENCRYPTION_KEY passes silently, and the mail and
+ * Redis settings are not looked at. Turning those into new fatal
+ * conditions would make an existing deployment refuse to boot on its next
+ * restart — a worse outcome than the gap. They are reported here instead,
+ * for the caller to LOG; nothing in this function throws.
+ *
+ * Same scope rules as the fatal check: production only, skipped by the
+ * explicit ALLOW_INSECURE_DEV_SECRETS=true opt-out (the local compose
+ * stack, where these values are the expected ones). Same secrecy rule:
+ * a warning names the variable, never its value.
+ */
+export type ProductionConfigCheck = ProductionSecretRequirement | "email" | "redis";
+
+/** The literal development credentials committed in docker/docker-compose.yml. Public knowledge — never acceptable on a real deployment. */
+const COMPOSE_DEV_STORAGE_ACCESS_KEY = "myev_minio_admin";
+const COMPOSE_DEV_STORAGE_SECRET_KEY = "myev_minio_dev_password";
+const COMPOSE_DEV_DATABASE_PASSWORD = "myev_dev_password";
+
+function databaseUrlPassword(databaseUrl: string): string | null {
+  try {
+    return decodeURIComponent(new URL(databaseUrl).password);
+  } catch {
+    return null;
+  }
+}
+
+export function findProductionConfigWarnings(
+  env: Record<string, string | undefined>,
+  checks: readonly ProductionConfigCheck[],
+): string[] {
+  if (env.NODE_ENV !== "production" || env.ALLOW_INSECURE_DEV_SECRETS === "true") return [];
+  const warnings: string[] = [];
+
+  if (checks.includes("database") && databaseUrlPassword(env.DATABASE_URL ?? "") === COMPOSE_DEV_DATABASE_PASSWORD) {
+    warnings.push("DATABASE_URL uses the development database password published in docker-compose.yml. Rotate it.");
+  }
+
+  if (checks.includes("storage")) {
+    if (!(env.STORAGE_ACCESS_KEY ?? "") || !(env.STORAGE_SECRET_KEY ?? "")) {
+      warnings.push("STORAGE_ACCESS_KEY / STORAGE_SECRET_KEY are not set: object storage reads and writes will fail.");
+    }
+    if (env.STORAGE_ACCESS_KEY === COMPOSE_DEV_STORAGE_ACCESS_KEY) {
+      warnings.push("STORAGE_ACCESS_KEY is the development access key published in docker-compose.yml. Rotate it.");
+    }
+    if (env.STORAGE_SECRET_KEY === COMPOSE_DEV_STORAGE_SECRET_KEY) {
+      warnings.push("STORAGE_SECRET_KEY is the development secret key published in docker-compose.yml. Rotate it.");
+    }
+  }
+
+  if (checks.includes("credentialEncryptionKey") && !(env.PUBLISHING_CREDENTIAL_ENCRYPTION_KEY ?? "")) {
+    warnings.push("PUBLISHING_CREDENTIAL_ENCRYPTION_KEY is not set: publishing channel credentials cannot be stored or used.");
+  }
+
+  if (checks.includes("email") && env.EMAIL_PROVIDER !== "smtp") {
+    warnings.push('EMAIL_PROVIDER is not "smtp": invitation, activation and password-reset emails go to the development mail catcher, not to real inboxes.');
+  }
+
+  if (checks.includes("redis") && !(env.REDIS_URL ?? "")) {
+    warnings.push("REDIS_URL is not set: queues, rate limiting and caches have no Redis to connect to.");
+  }
+
+  return warnings;
+}

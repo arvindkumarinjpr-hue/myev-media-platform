@@ -5,6 +5,7 @@
 export * from "./config/worker-core-config";
 export * from "./bootstrap";
 export * from "./queue/queue-registry.token";
+export * from "./queue/job-workspace-binding";
 
 export * from "./prisma/prisma.service";
 export * from "./prisma/prisma.module";

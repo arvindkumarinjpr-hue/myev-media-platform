@@ -633,6 +633,27 @@ export class MediaAssetsService {
         };
       }
 
+      // Audit remediation: re-check that the object is still the one that
+      // was just verified. The client's presigned PUT URL stays valid
+      // while every step above runs (size, magic bytes, checksum, malware
+      // scan each read the object separately), so the bytes could be
+      // replaced part-way through and an asset activated whose stored
+      // content was never the content that passed. A second HEAD whose
+      // ETag or size differs from the first means exactly that; the
+      // attempt ends retryable, and a retry verifies whatever is there
+      // now from the start. (A swap AFTER activation is not closed by
+      // this — see the note on `finalizeVerification`.)
+      let recheck;
+      try {
+        recheck = await withTimeout((signal) => this.storage.headObject(row.objectKey, { signal }), media.storageOperationTimeoutSeconds * 1000);
+      } catch (error) {
+        this.logger.debug({ event: "MEDIA_ASSET_VERIFICATION_STEP_FAILED", step: "headObjectRecheck", assetId: row.id, error: (error as Error).message });
+        return { kind: "retryable", reason: "storage_metadata_timeout", verifiedMimeType, verifiedSizeBytes: reportedSize, verifiedChecksumSha256 };
+      }
+      if (!recheck.exists || recheck.etag !== head.etag || (recheck.reportedSizeBytes ?? 0) !== reportedSize) {
+        return { kind: "retryable", reason: "object_changed_during_verification", verifiedMimeType, verifiedSizeBytes: reportedSize, verifiedChecksumSha256 };
+      }
+
       return {
         kind: "success",
         verifiedMimeType,
@@ -654,6 +675,16 @@ export class MediaAssetsService {
    * statement (deadlock-safe, same discipline as Module 1C's
    * transferOwnership), archives the old row, THEN activates the new one
    * — never the reverse.
+   *
+   * Audit note (open item): activation trusts the object at `objectKey`
+   * to stay what `runOutsideVerification` saw. Its closing ETag/size
+   * re-check narrows that to the moment just before this transaction,
+   * but the upload URL can still be valid afterwards, and nothing stored
+   * on the row can detect a later overwrite except a full re-hash
+   * against `verifiedChecksumSha256`. Closing it properly needs storage
+   * the client cannot write to after verification (copy to a
+   * server-owned key, or pin an object version) — a schema and storage
+   * layout change, deliberately not attempted here.
    */
   private async finalizeVerification(
     claimedRow: LockedAssetRow,

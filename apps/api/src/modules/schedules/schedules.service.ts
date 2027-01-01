@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from "@nestjs/common";
 import { plainToInstance } from "class-transformer";
 import { validate } from "class-validator";
 import { InvalidCronExpressionError, InvalidScheduleTimezoneError, computeNextOccurrence, computeNextOccurrences, validateCronExpression, validateTimezone, type QueueRegistry } from "@myev/shared";
@@ -10,6 +10,36 @@ import type { CreateScheduleDto } from "./dto/create-schedule.dto";
 import type { UpdateScheduleDto } from "./dto/update-schedule.dto";
 
 const DEFAULT_TIMEZONE = "UTC";
+
+/**
+ * Audit remediation (re-audit): the job types a caller may schedule, or
+ * re-point with a new payload, through the Schedules API.
+ *
+ * This API used to accept ANY registered job type with a caller-supplied
+ * payload. Every other registered type (ai.execute.v1,
+ * publishing.execute.v1, publishing.dispatch.v1, media.*.v1) is an
+ * internal execute/dispatch job whose payload is just the id of a domain
+ * row — and the domain service that normally enqueues it is what checks
+ * permission, workspace ownership, approval state and quota first.
+ * Scheduling one directly let a workspace admin run those jobs against
+ * arbitrary ids (the payload even names its own workspace) with every one
+ * of those gates skipped: a confused deputy.
+ *
+ * Deliberately an explicit allowlist, not a denylist: a job type added to
+ * the registry later stays unschedulable here until someone decides it is
+ * safe and lists it. Code that writes `scheduled_jobs` rows itself through
+ * Prisma (never through this service) is unaffected.
+ */
+export const API_SCHEDULABLE_JOB_TYPES: ReadonlySet<string> = new Set(["system.ping.v1"]);
+
+function assertApiSchedulable(jobType: string): void {
+  if (!API_SCHEDULABLE_JOB_TYPES.has(jobType)) {
+    throw new ForbiddenException({
+      code: "JOB_TYPE_NOT_SCHEDULABLE",
+      message: `"${jobType}" is an internal job type and cannot be scheduled, or given a new payload, through the Schedules API.`,
+    });
+  }
+}
 
 /**
  * Module 1F Milestone 7 (Scheduler Foundation), Revision 3. Backs both
@@ -59,6 +89,7 @@ export class SchedulesService {
     if (!manifest) {
       throw new BadRequestException({ code: "JOB_TYPE_UNKNOWN", message: `"${dto.jobType}" is not a registered job type.` });
     }
+    assertApiSchedulable(dto.jobType);
 
     const payload = plainToInstance(manifest.payloadDto, dto.payload);
     const validationErrors = await validate(payload);
@@ -130,6 +161,10 @@ export class SchedulesService {
         // path has a caller to report it to.
         throw new BadRequestException({ code: "JOB_TYPE_UNKNOWN", message: `"${existing.jobType}" is no longer a registered job type.` });
       }
+      // An internally-created schedule of a non-allowlisted type may still
+      // have its cron/timezone edited here, but never its payload — that
+      // is the same "run an internal job against an id of my choosing".
+      assertApiSchedulable(existing.jobType);
       const instance = plainToInstance(manifest.payloadDto, dto.payload);
       const validationErrors = await validate(instance);
       if (validationErrors.length > 0) {

@@ -1,5 +1,5 @@
 import { pino, stdSerializers } from "pino";
-import { LOG_REDACT_CENSOR, logRedactOptions } from "./logging";
+import { LOG_REDACT_CENSOR, logRedactOptions, scrubUrlSecrets, serializeRequestForLog } from "./logging";
 
 /**
  * Module 6 Phase 6.5-A — proves the API log-redaction contract with a
@@ -121,5 +121,68 @@ describe("API log redaction", () => {
     expect(text()).not.toContain(SECRET);
     expect(text()).toContain(LOG_REDACT_CENSOR);
     expect(text()).toContain("application/json");
+  });
+});
+
+describe("scrubUrlSecrets", () => {
+  const R = LOG_REDACT_CENSOR;
+
+  it("redacts the OAuth callback values and leaves the path and other parameters byte-for-byte", () => {
+    expect(scrubUrlSecrets("/api/v1/publishing/oauth/youtube/callback?code=4/0Abc-DEF&state=xyz.123&scope=a%20b")).toBe(
+      `/api/v1/publishing/oauth/youtube/callback?code=${R}&state=${R}&scope=a%20b`,
+    );
+  });
+
+  it("redacts discoveryToken, token and access_token", () => {
+    expect(scrubUrlSecrets("/x?discoveryToken=d1&page=2")).toBe(`/x?discoveryToken=${R}&page=2`);
+    expect(scrubUrlSecrets("/x?token=t1")).toBe(`/x?token=${R}`);
+    expect(scrubUrlSecrets("/x?a=1&access_token=at1&b=2")).toBe(`/x?a=1&access_token=${R}&b=2`);
+  });
+
+  it("matches parameter names case-insensitively and when percent-encoded", () => {
+    expect(scrubUrlSecrets("/x?CODE=1&State=2&DISCOVERYTOKEN=3")).toBe(`/x?CODE=${R}&State=${R}&DISCOVERYTOKEN=${R}`);
+    expect(scrubUrlSecrets("/x?%63ode=secret")).toBe(`/x?%63ode=${R}`);
+  });
+
+  it("redacts every occurrence of a repeated parameter and an empty value", () => {
+    expect(scrubUrlSecrets("/x?code=a&code=b&code=")).toBe(`/x?code=${R}&code=${R}&code=${R}`);
+  });
+
+  it("does not touch parameters that merely contain a sensitive name", () => {
+    const url = "/x?codec=h264&statement=1&tokenizer=bpe&mycode=7&q=code=abc";
+    expect(scrubUrlSecrets(url)).toBe(url);
+  });
+
+  it("keeps a value-less parameter, a fragment, and an absolute URL intact", () => {
+    expect(scrubUrlSecrets("/x?code&a=1")).toBe("/x?code&a=1");
+    expect(scrubUrlSecrets("/x?state=s1#frag?code=kept")).toBe(`/x?state=${R}#frag?code=kept`);
+    expect(scrubUrlSecrets("https://api.example.test/cb?code=abc&ok=1")).toBe(`https://api.example.test/cb?code=${R}&ok=1`);
+  });
+
+  it("returns a URL with no query string unchanged, including a path that contains a sensitive word", () => {
+    expect(scrubUrlSecrets("/api/v1/code/state")).toBe("/api/v1/code/state");
+    expect(scrubUrlSecrets("")).toBe("");
+    expect(scrubUrlSecrets("/x?")).toBe("/x?");
+  });
+
+  it("survives a malformed percent-escape without throwing", () => {
+    expect(scrubUrlSecrets("/x?%E0%A4%A=1&code=abc")).toBe(`/x?%E0%A4%A=1&code=${R}`);
+  });
+});
+
+describe("serializeRequestForLog", () => {
+  it("scrubs both the url and the parsed query object, without mutating the live query object", () => {
+    const liveQuery = { code: "abc", state: "s1", discoveryToken: "d1", channel: "youtube" };
+    const out = serializeRequestForLog({ method: "GET", url: "/cb?code=abc&state=s1&discoveryToken=d1&channel=youtube", query: liveQuery, headers: { host: "h" } });
+    expect(out.url).toBe(`/cb?code=${LOG_REDACT_CENSOR}&state=${LOG_REDACT_CENSOR}&discoveryToken=${LOG_REDACT_CENSOR}&channel=youtube`);
+    expect(out.query).toEqual({ code: LOG_REDACT_CENSOR, state: LOG_REDACT_CENSOR, discoveryToken: LOG_REDACT_CENSOR, channel: "youtube" });
+    expect(liveQuery.code).toBe("abc");
+    expect(out.method).toBe("GET");
+    expect(out.headers).toEqual({ host: "h" });
+  });
+
+  it("passes a request with no url/query through untouched", () => {
+    const bare: { method: string; url?: string; query?: unknown } = { method: "GET" };
+    expect(serializeRequestForLog(bare)).toEqual({ method: "GET" });
   });
 });

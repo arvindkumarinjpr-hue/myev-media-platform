@@ -1,6 +1,6 @@
 import { PublishingProviderPermanentError, PublishingProviderRetryableError } from "../publishing-provider-error";
 import type { PublishingExecutionCallbacks, PublishingPublishInput } from "../publishing-provider.interface";
-import { FacebookChannelProvider } from "./facebook-channel-provider";
+import { FacebookChannelProvider, isFacebookCheckpoint } from "./facebook-channel-provider";
 import { startMetaFixtureServer, type MetaFixtureServer } from "./meta-test-fixture-server";
 
 const CREDENTIAL = { accessToken: "fixture-page-token", pageId: "page-123" };
@@ -216,6 +216,92 @@ describe("FacebookChannelProvider", () => {
       expect(server.requests).toHaveLength(0);
     });
 
+    // Audit remediation — the attempt marker may be cleared ONLY when
+    // Facebook's answer proves the post was not created.
+    function callbacksWithClear(mediaReader: NonNullable<PublishingExecutionCallbacks["mediaReader"]>) {
+      const base = callbacksWithCheckpoint(mediaReader);
+      let cleared = 0;
+      base.callbacks.clearCheckpoint = async () => {
+        cleared += 1;
+      };
+      return { ...base, getCleared: () => cleared };
+    }
+
+    it("clears the attempt marker when /feed is definitely rejected (4xx with a Graph error body), so an ordinary retry can proceed", async () => {
+      server = await startMetaFixtureServer(() => ({ status: 400, json: { error: { message: "Invalid parameter", type: "OAuthException", code: 100 } } }));
+      const provider = new FacebookChannelProvider({ appId: "app-1", graphBaseUrl: server.url, uploadBaseUrl: server.url });
+      const { callbacks, getSaved, getCleared } = callbacksWithClear(mediaReaderFor(VIDEO_BYTES));
+
+      await expect(provider.publish(SOCIAL_INPUT, CREDENTIAL, callbacks)).rejects.toMatchObject({ errorCode: "META_INVALID_PAYLOAD" });
+      expect(getSaved()).toEqual([{ phase: "SOCIAL_POST_ATTEMPTED" }]);
+      expect(getCleared()).toBe(1);
+    });
+
+    it("clears the attempt marker on a rejected rate-limit answer (4xx, code 4) — the post was not created", async () => {
+      server = await startMetaFixtureServer(() => ({ status: 400, json: { error: { message: "Too many calls", code: 4 } } }));
+      const provider = new FacebookChannelProvider({ appId: "app-1", graphBaseUrl: server.url, uploadBaseUrl: server.url });
+      const { callbacks, getCleared } = callbacksWithClear(mediaReaderFor(VIDEO_BYTES));
+
+      await expect(provider.publish(SOCIAL_INPUT, CREDENTIAL, callbacks)).rejects.toBeInstanceOf(PublishingProviderRetryableError);
+      expect(getCleared()).toBe(1);
+    });
+
+    it.each([
+      ["a 5xx with a Graph error body", { status: 500, json: { error: { message: "boom", code: 100 } } }],
+      ["a 5xx with no body", { status: 503, json: undefined }],
+      ["a 4xx with no structured Graph error (proxy page)", { status: 400, json: { message: "Bad Request" } }],
+      ["a 4xx Meta flags is_transient", { status: 400, json: { error: { message: "try later", code: 100, is_transient: true } } }],
+      ["Meta's catch-all unknown error (code 1)", { status: 400, json: { error: { message: "An unknown error occurred", code: 1 } } }],
+      ["a 2xx whose body carries no post id", { status: 200, json: { success: true } }],
+    ])("KEEPS the attempt marker when the outcome is unknown: %s", async (_label, response) => {
+      server = await startMetaFixtureServer(() => response);
+      const provider = new FacebookChannelProvider({ appId: "app-1", graphBaseUrl: server.url, uploadBaseUrl: server.url });
+      const { callbacks, getSaved, getCleared } = callbacksWithClear(mediaReaderFor(VIDEO_BYTES));
+
+      await expect(provider.publish(SOCIAL_INPUT, CREDENTIAL, callbacks)).rejects.toBeDefined();
+      expect(getSaved()).toEqual([{ phase: "SOCIAL_POST_ATTEMPTED" }]);
+      expect(getCleared()).toBe(0);
+    });
+
+    it("KEEPS the attempt marker on a network failure (no response at all)", async () => {
+      const provider = new FacebookChannelProvider({ appId: "app-1", graphBaseUrl: "http://127.0.0.1:1", uploadBaseUrl: "http://127.0.0.1:1" });
+      const { callbacks, getCleared } = callbacksWithClear(mediaReaderFor(VIDEO_BYTES));
+
+      await expect(provider.publish(SOCIAL_INPUT, CREDENTIAL, callbacks)).rejects.toMatchObject({ errorCode: "META_NETWORK_ERROR" });
+      expect(getCleared()).toBe(0);
+    });
+
+    it("a failing clearCheckpoint never masks the classified rejection (the marker simply stays — the conservative outcome)", async () => {
+      server = await startMetaFixtureServer(() => ({ status: 400, json: { error: { message: "Invalid parameter", code: 100 } } }));
+      const provider = new FacebookChannelProvider({ appId: "app-1", graphBaseUrl: server.url, uploadBaseUrl: server.url });
+      const { callbacks } = callbacksWithCheckpoint(mediaReaderFor(VIDEO_BYTES));
+      callbacks.clearCheckpoint = async () => {
+        throw new Error("database unavailable");
+      };
+
+      await expect(provider.publish(SOCIAL_INPUT, CREDENTIAL, callbacks)).rejects.toMatchObject({ errorCode: "META_INVALID_PAYLOAD" });
+    });
+
+    it("VIDEO: clears PAGE_POST_ATTEMPTED when /videos is definitely rejected, keeps it on a 5xx", async () => {
+      let videoResponse: { status: number; json: unknown } = { status: 400, json: { error: { message: "Invalid token.", code: 190 } } };
+      server = await startMetaFixtureServer((req) => {
+        if (req.path === `/v25.0/app-1/uploads`) return { status: 200, json: { id: "upload:sess-rej" } };
+        if (req.path === "/upload:sess-rej") return { status: 200, json: { h: "handle-rej" } };
+        return videoResponse;
+      });
+      const provider = new FacebookChannelProvider({ appId: "app-1", graphBaseUrl: server.url, uploadBaseUrl: server.url });
+
+      const rejected = callbacksWithClear(mediaReaderFor(VIDEO_BYTES));
+      await expect(provider.publish(BASE_INPUT, CREDENTIAL, rejected.callbacks)).rejects.toMatchObject({ errorCode: "META_UNAUTHORIZED" });
+      expect(rejected.getSaved().map((c) => c.phase)).toEqual(["UPLOAD_SESSION", "PAGE_POST_ATTEMPTED"]);
+      expect(rejected.getCleared()).toBe(1);
+
+      videoResponse = { status: 502, json: undefined };
+      const unknown = callbacksWithClear(mediaReaderFor(VIDEO_BYTES));
+      await expect(provider.publish(BASE_INPUT, CREDENTIAL, unknown.callbacks)).rejects.toBeInstanceOf(PublishingProviderRetryableError);
+      expect(unknown.getCleared()).toBe(0);
+    });
+
     it("a VIDEO-typed attached artifact reuses the existing resumable-upload path verbatim", async () => {
       server = await startMetaFixtureServer((req) => {
         if (req.path === `/v25.0/app-1/uploads`) return { status: 200, json: { id: "upload:sess-social" } };
@@ -239,5 +325,14 @@ describe("FacebookChannelProvider", () => {
       await expect(provider.publish({ ...SOCIAL_INPUT, artifact: { mediaAssetPublicId: "asset-image" } }, CREDENTIAL, callbacks)).rejects.toMatchObject({ errorCode: "FACEBOOK_SOCIAL_IMAGE_NOT_YET_SUPPORTED" });
       expect(server.requests).toHaveLength(0);
     });
+  });
+
+  it("isFacebookCheckpoint accepts BOTH shapes this provider saves, and nothing else", () => {
+    expect(isFacebookCheckpoint({ phase: "UPLOAD_SESSION", uploadSessionId: "s" })).toBe(true);
+    expect(isFacebookCheckpoint({ phase: "PAGE_POST_ATTEMPTED", uploadSessionId: "s" })).toBe(true);
+    expect(isFacebookCheckpoint({ phase: "SOCIAL_POST_ATTEMPTED" })).toBe(true);
+    expect(isFacebookCheckpoint({ phase: "UPLOAD_SESSION" })).toBe(false);
+    expect(isFacebookCheckpoint({ containerId: "ig" })).toBe(false);
+    expect(isFacebookCheckpoint(null)).toBe(false);
   });
 });

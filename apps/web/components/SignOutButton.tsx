@@ -19,9 +19,13 @@ export function SignOutButton() {
       onClick={async () => {
         if (pending) return;
         setPending(true);
-        await logout();
+        // Always on to /login, whatever happened to the request. If the
+        // cookies could not be cleared the user may land back here, so
+        // the button must be usable again rather than spinning forever.
+        const signedOut = await logout();
         router.push("/login");
         router.refresh();
+        if (!signedOut) setPending(false);
       }}
     >
       Sign out

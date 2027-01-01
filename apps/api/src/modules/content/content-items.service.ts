@@ -167,6 +167,18 @@ export class ContentItemsService {
     if (!allowed) {
       throw new ForbiddenException({ code: "PERMISSION_DENIED", message: `Missing required permission to create ${dto.contentType} content.` });
     }
+    // Audit remediation (re-audit): a SOCIAL_POST created here had no
+    // SocialPost row and no approved source, yet the social routes (which
+    // check only contentType) would still submit and approve it. A social
+    // post exists only as the output of SocialGenerationService, which
+    // writes the item, its version and its SocialPost row in one
+    // transaction and never calls this method.
+    if (dto.contentType === "SOCIAL_POST") {
+      throw new ConflictException({
+        code: "CONTENT_ITEM_TYPE_VIA_PIPELINE",
+        message: "A social post can only be created through the Social Media pipeline (POST /api/v1/workspaces/:workspaceId/social-posts), from an approved source item.",
+      });
+    }
     this.bodyValidator.validate(dto.contentType, dto.body);
 
     let projectInternalId: string | null = null;
@@ -523,10 +535,9 @@ export class ContentItemsService {
     //    F) — every SOCIAL_POST item exists only because Module 10's own
     //    domain service created it (mirrors BLOG's reasoning exactly:
     //    there is no "plain Module 1E SOCIAL_POST" concept to leave
-    //    unsealed, unlike VIDEO). `viaSocialPipeline` is never set by
-    //    anything in Phase 10.1 — Module 10's own pipeline service, which
-    //    will pass it, does not exist yet — so this seal is real
-    //    protection from day one, not a placeholder.
+    //    unsealed, unlike VIDEO — create() refuses the type outright).
+    //    `viaSocialPipeline` is passed only by SocialService
+    //    .submitForReview (the /social-posts route).
     options?: { viaBlogPipeline?: boolean; viaVideoPipeline?: boolean; viaSocialPipeline?: boolean },
   ): Promise<ContentItemWithPublicRefs> {
     const item = await this.resolveForAction(workspace.id, actor, itemPublicId, "edit");
@@ -742,10 +753,18 @@ export class ContentItemsService {
     const canApprove = await this.permissions.can(actor.publicId, workspace.id, "approve", item.contentType);
     await this.prisma.$transaction(async (tx) => {
       const locked = await this.lockItemOrThrow(tx, item.id);
-      if ((locked.status === "REVIEW" || locked.status === "APPROVED") && !canApprove) {
+      // Audit remediation (re-audit): archive() needs only edit permission
+      // and accepts REVIEW/APPROVED, so archive-then-delete removed approved
+      // content with no approver involved. An archived item is judged by
+      // the status it was archived FROM.
+      const reviewLevelStatus = locked.status === "ARCHIVED" ? locked.archivedFromStatus : locked.status;
+      if ((reviewLevelStatus === "REVIEW" || reviewLevelStatus === "APPROVED") && !canApprove) {
         throw new ForbiddenException({
           code: "CONTENT_ITEM_DELETE_REQUIRES_APPROVER",
-          message: `Deleting a content item in status ${locked.status} requires approval permission.`,
+          message:
+            locked.status === "ARCHIVED"
+              ? `Deleting a content item archived from status ${reviewLevelStatus} requires approval permission.`
+              : `Deleting a content item in status ${locked.status} requires approval permission.`,
         });
       }
       await tx.contentItem.update({ where: { id: locked.id }, data: { status: "DELETED", deletedAt: new Date() } });

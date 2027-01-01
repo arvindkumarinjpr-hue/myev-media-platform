@@ -48,6 +48,7 @@ describe("assertPublicationTargetTransition", () => {
     ["SCHEDULED", "CANCELLED"],
     ["QUEUED", "PUBLISHING"],
     ["QUEUED", "CANCELLED"],
+    ["QUEUED", "FAILED"],
     ["PUBLISHING", "PUBLISHED"],
     ["PUBLISHING", "FAILED"],
     ["FAILED", "QUEUED"],

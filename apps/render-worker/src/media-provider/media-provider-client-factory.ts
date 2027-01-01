@@ -35,7 +35,11 @@ export function buildImageProviderRegistry(cfg: WorkerConfig["mediaProviders"], 
 
   if (cfg.imageProviderId === "openai") {
     if (aiCfg.openai.apiKey) {
-      providers.push(new OpenAiImageProvider(new OpenAI({ apiKey: aiCfg.openai.apiKey }), { model: cfg.openaiImageModel }));
+      // Audit remediation: `maxRetries: 0` — the SDK's own two silent
+      // retries sat underneath media.image-generate.v1's retry policy, so
+      // one job could pay for up to nine image generations. Retrying is
+      // the job engine's decision alone.
+      providers.push(new OpenAiImageProvider(new OpenAI({ apiKey: aiCfg.openai.apiKey, maxRetries: 0 }), { model: cfg.openaiImageModel }));
       logger.log(`OpenAI image provider configured (model: ${cfg.openaiImageModel})`);
     } else {
       logger.warn("MEDIA_IMAGE_PROVIDER=openai but OPENAI_API_KEY is not set — falling back to the fake image provider");

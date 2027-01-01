@@ -19,8 +19,11 @@ export class PublishingExecuteProcessor {
     @InjectPinoLogger(PublishingExecuteProcessor.name) private readonly logger: PinoLogger,
   ) {}
 
-  readonly handle: ProcessorHandler<PublishingExecuteV1Payload, PublishingExecuteV1Result> = async (payload: PublishingExecuteV1Payload, _context: ProcessorContext) => {
-    const outcome = await this.execution.execute(payload.workspacePublicId, payload.publicationTargetPublicId);
+  readonly handle: ProcessorHandler<PublishingExecuteV1Payload, PublishingExecuteV1Result> = async (payload: PublishingExecuteV1Payload, context: ProcessorContext) => {
+    // Audit remediation: the job's own id (so the execution can prove the
+    // payload's workspace is the BackgroundJob's workspace) and the
+    // engine's abort signal (so a timed-out upload actually stops).
+    const outcome = await this.execution.execute(payload.workspacePublicId, payload.publicationTargetPublicId, { backgroundJobId: context.jobId, signal: context.signal });
 
     if (outcome.kind === "success") {
       return { publicationTargetPublicId: payload.publicationTargetPublicId };

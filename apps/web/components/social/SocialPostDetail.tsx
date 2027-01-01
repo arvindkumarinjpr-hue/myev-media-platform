@@ -7,6 +7,7 @@ import { publishingApi } from "../../lib/api/publishing";
 import { socialApi } from "../../lib/api/social";
 import { ApiError, friendlyMessage } from "../../lib/errors";
 import { hasPermission } from "../../lib/permissions";
+import { useActionLock } from "../../lib/useActionLock";
 import { useSession } from "../../contexts/session-context";
 import type { KnowledgePackSummary, PublishingAccountView, PublishingReadinessResult, SocialPostDetail as SocialPostDetailType } from "../../lib/types";
 import { readinessReasonLabel } from "../publishing/publishingLabels";
@@ -38,8 +39,11 @@ interface Ctx {
   detail: SocialPostDetailType;
   caps: Caps;
   editable: boolean;
-  run: (key: string, runner: () => Promise<unknown>) => Promise<void>;
+  /** Resolves to whether the action itself succeeded. */
+  run: (key: string, runner: () => Promise<unknown>) => Promise<boolean>;
   busy: (key: string) => boolean;
+  /** True while any action on this post is in flight — every action control is disabled then. */
+  locked: boolean;
 }
 
 export function SocialPostDetail({ workspaceId, itemId }: { workspaceId: string; itemId: string }) {
@@ -47,18 +51,36 @@ export function SocialPostDetail({ workspaceId, itemId }: { workspaceId: string;
   const [detail, setDetail] = useState<SocialPostDetailType | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  // One action at a time: every other control is disabled while one is in
+  // flight, and a second click is refused outright (lib/useActionLock.ts).
+  const { runExclusive, control, locked } = useActionLock();
 
+  /** Loads the post. Resolves to whether it succeeded. */
   const load = useCallback(() => {
     setLoadError(null);
-    socialApi
+    return socialApi
       .get(workspaceId, itemId)
-      .then(setDetail)
-      .catch((err) => setLoadError(friendlyMessage(err)));
+      .then((fresh) => {
+        setDetail(fresh);
+        setRefreshFailed(false);
+        return true;
+      })
+      .catch((err) => {
+        setLoadError(friendlyMessage(err));
+        return false;
+      });
   }, [workspaceId, itemId]);
 
-  useEffect(load, [load]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  /** The manual "Refresh" after a post-action reload failed: the post, and everything keyed on refreshToken (version history). */
+  const refresh = useCallback(async () => {
+    if (await load()) setRefreshToken((t) => t + 1);
+  }, [load]);
 
   // Module 10 Phase 10.6 — unlike VideoPipeline's own mutations (which
   // return the full enriched read model directly), every Social mutation
@@ -68,24 +90,40 @@ export function SocialPostDetail({ workspaceId, itemId }: { workspaceId: string;
   // verbatim — see social.ts's own doc comment). So `run()` always
   // re-fetches the full detail after a successful mutation instead of
   // trusting the mutation's own response body.
+  //
+  // Audit remediation: the mutation and that re-fetch are reported
+  // separately. They shared one try/catch, so when the action succeeded
+  // and only the follow-up GET failed, the user was shown an error — an
+  // invitation to press the button again and repeat an action (possibly a
+  // paid regeneration) that had already gone through. Resolves to whether
+  // the action itself succeeded.
   const run = useCallback(
-    async (key: string, runner: () => Promise<unknown>) => {
-      setBusyAction(key);
-      setActionError(null);
-      try {
-        await runner();
-        const fresh = await socialApi.get(workspaceId, itemId);
-        setDetail(fresh);
-        setRefreshToken((t) => t + 1);
-      } catch (err) {
-        setActionError(err instanceof ApiError ? err.message : friendlyMessage(err));
-      } finally {
-        setBusyAction(null);
-      }
+    async (key: string, runner: () => Promise<unknown>): Promise<boolean> => {
+      let succeeded = false;
+      await runExclusive(key, async () => {
+        setActionError(null);
+        try {
+          await runner();
+        } catch (err) {
+          setActionError(err instanceof ApiError ? err.message : friendlyMessage(err));
+          return;
+        }
+        succeeded = true;
+        try {
+          const fresh = await socialApi.get(workspaceId, itemId);
+          setDetail(fresh);
+          setRefreshFailed(false);
+          setLoadError(null);
+          setRefreshToken((t) => t + 1);
+        } catch {
+          setRefreshFailed(true);
+        }
+      });
+      return succeeded;
     },
-    [workspaceId, itemId],
+    [workspaceId, itemId, runExclusive],
   );
-  const busy = (key: string) => busyAction === key;
+  const busy = (key: string) => control(key).loading;
 
   if (loadError && !detail) return <Alert tone="danger">{loadError}</Alert>;
   if (!detail) return <LoadingState label="Loading social post…" />;
@@ -96,7 +134,7 @@ export function SocialPostDetail({ workspaceId, itemId }: { workspaceId: string;
     approve: hasPermission(permissions, "SOCIAL_APPROVE"),
   };
   const editable = detail.status === "DRAFT" || detail.status === "IN_PROGRESS";
-  const ctx: Ctx = { workspaceId, itemId, detail, caps, editable, run, busy };
+  const ctx: Ctx = { workspaceId, itemId, detail, caps, editable, run, busy, locked };
 
   return (
     <div className={styles.page}>
@@ -120,6 +158,19 @@ export function SocialPostDetail({ workspaceId, itemId }: { workspaceId: string;
         </div>
       </header>
 
+      {refreshFailed && (
+        <Alert
+          tone="warning"
+          role="status"
+          action={
+            <Button variant="secondary" size="sm" onClick={() => void refresh()}>
+              Refresh
+            </Button>
+          }
+        >
+          Your change was saved, but this page could not be refreshed and may be showing the previous state. Refresh before doing anything else — there is no need to repeat the action.
+        </Alert>
+      )}
       {loadError && (
         <Alert tone="warning" role="status">
           {loadError} — showing the last loaded state.
@@ -168,7 +219,7 @@ function Panel({ title, badge, children }: { title: string; badge?: ReactNode; c
 
 // --- Caption / hashtags / CTA -----------------------------------
 
-function ContentEditor({ workspaceId, itemId, detail, caps, editable, run, busy }: Ctx) {
+function ContentEditor({ workspaceId, itemId, detail, caps, editable, run, busy, locked }: Ctx) {
   const [editing, setEditing] = useState(false);
   const [caption, setCaption] = useState(detail.caption ?? "");
   const [hashtags, setHashtags] = useState<string[]>(detail.hashtags);
@@ -194,8 +245,9 @@ function ContentEditor({ workspaceId, itemId, detail, caps, editable, run, busy 
   }, [workspaceId, caps.edit, editable, packs]);
 
   async function save() {
-    await run("save", () => socialApi.edit(workspaceId, itemId, { caption: caption.trim(), hashtags, ctaObjective }));
-    setEditing(false);
+    // Leave the editor only when the save went through: closing it on a
+    // failure threw the user's edits away.
+    if (await run("save", () => socialApi.edit(workspaceId, itemId, { caption: caption.trim(), hashtags, ctaObjective }))) setEditing(false);
   }
 
   async function regenerate() {
@@ -213,7 +265,7 @@ function ContentEditor({ workspaceId, itemId, detail, caps, editable, run, busy 
         {detail.ctaObjective && <p className={styles.cta}>CTA: {detail.ctaObjective}</p>}
         {caps.edit && editable ? (
           <div className={styles.panelActions}>
-            <Button size="sm" variant="secondary" onClick={() => setEditing(true)}>
+            <Button size="sm" variant="secondary" disabled={locked} onClick={() => setEditing(true)}>
               Edit
             </Button>
             {packs !== null && (
@@ -226,7 +278,7 @@ function ContentEditor({ workspaceId, itemId, detail, caps, editable, run, busy 
                     </option>
                   ))}
                 </Select>
-                <Button size="sm" variant="secondary" disabled={!knowledgePackVersionId} loading={busy("regenerate")} onClick={regenerate}>
+                <Button size="sm" variant="secondary" disabled={!knowledgePackVersionId || locked} loading={busy("regenerate")} onClick={regenerate}>
                   Regenerate
                 </Button>
               </>
@@ -251,10 +303,10 @@ function ContentEditor({ workspaceId, itemId, detail, caps, editable, run, busy 
         {(field) => <Textarea {...field} rows={2} value={ctaObjective} onChange={(e) => setCtaObjective(e.target.value)} />}
       </FormField>
       <div className={styles.panelActions}>
-        <Button variant="ghost" size="sm" disabled={busy("save")} onClick={() => setEditing(false)}>
+        <Button variant="ghost" size="sm" disabled={locked} onClick={() => setEditing(false)}>
           Cancel
         </Button>
-        <Button size="sm" loading={busy("save")} disabled={!caption.trim()} onClick={save}>
+        <Button size="sm" loading={busy("save")} disabled={!caption.trim() || locked} onClick={save}>
           Save
         </Button>
       </div>
@@ -264,7 +316,7 @@ function ContentEditor({ workspaceId, itemId, detail, caps, editable, run, busy 
 
 // --- Media --------------------------------------------------------
 
-function MediaSection({ workspaceId, itemId, detail, editable, run, busy }: Ctx) {
+function MediaSection({ workspaceId, itemId, detail, editable, run, busy, locked }: Ctx) {
   return (
     <SocialMediaPicker
       workspaceId={workspaceId}
@@ -274,6 +326,7 @@ function MediaSection({ workspaceId, itemId, detail, editable, run, busy }: Ctx)
       currentMedia={detail.media}
       editable={editable}
       busy={busy("media")}
+      disabled={locked}
       onSelect={(mediaAssetPublicId) => run("media", () => socialApi.edit(workspaceId, itemId, { mediaAssetPublicId }))}
       onDetach={() => run("media", () => socialApi.edit(workspaceId, itemId, { mediaAssetPublicId: null }))}
     />
@@ -342,7 +395,7 @@ function ReadinessSection({ workspaceId, detail }: { workspaceId: string; detail
 
 // --- Review / approval / publishing handoff --------------------------
 
-function ReviewSection({ workspaceId, itemId, detail, caps, run, busy }: Ctx) {
+function ReviewSection({ workspaceId, itemId, detail, caps, run, busy, locked }: Ctx) {
   const [comment, setComment] = useState("");
 
   if (detail.status === "APPROVED") {
@@ -363,13 +416,13 @@ function ReviewSection({ workspaceId, itemId, detail, caps, run, busy }: Ctx) {
           {(field) => <Textarea {...field} rows={2} value={comment} onChange={(e) => setComment(e.target.value)} />}
         </FormField>
         <div className={styles.panelActions}>
-          <Button size="sm" loading={busy("approve")} onClick={() => run("approve", () => socialApi.approve(workspaceId, itemId, comment.trim() || undefined))}>
+          <Button size="sm" disabled={locked} loading={busy("approve")} onClick={() => run("approve", () => socialApi.approve(workspaceId, itemId, comment.trim() || undefined))}>
             Approve
           </Button>
           <Button
             size="sm"
             variant="danger"
-            disabled={!comment.trim()}
+            disabled={!comment.trim() || locked}
             loading={busy("reject")}
             onClick={() => run("reject", () => socialApi.reject(workspaceId, itemId, comment.trim()))}
           >
@@ -383,7 +436,7 @@ function ReviewSection({ workspaceId, itemId, detail, caps, run, busy }: Ctx) {
   }
 
   return caps.edit ? (
-    <Button size="sm" loading={busy("submit")} onClick={() => run("submit", () => socialApi.submitForReview(workspaceId, itemId))}>
+    <Button size="sm" disabled={locked} loading={busy("submit")} onClick={() => run("submit", () => socialApi.submitForReview(workspaceId, itemId))}>
       Submit for review
     </Button>
   ) : (

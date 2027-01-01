@@ -19,9 +19,13 @@ export function AccountMenu({ role }: { role?: string }) {
   async function handleSignOut() {
     if (signingOut) return;
     setSigningOut(true);
-    await logout();
+    // Always on to /login, whatever happened to the request. If the
+    // cookies could not be cleared the user may land back here, so the
+    // item must be usable again rather than stuck on "Signing out…".
+    const signedOut = await logout();
     router.push("/login");
     router.refresh();
+    if (!signedOut) setSigningOut(false);
   }
 
   return (

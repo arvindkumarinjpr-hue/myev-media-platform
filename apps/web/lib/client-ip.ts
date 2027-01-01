@@ -14,12 +14,32 @@
  * Off by default: without a trusted proxy in front, the header is
  * whatever the client sent, and forwarding it would let anyone pick their
  * own rate-limit bucket. The API's per-account limit still applies then.
+ *
+ * X-Forwarded-For is the only header read. There used to be a fallback to
+ * X-Real-IP when it was absent, but the trust switch is a statement about
+ * X-Forwarded-For alone: a proxy that appends that header does not
+ * necessarily overwrite X-Real-IP, and when it sets neither, X-Real-IP is
+ * simply whatever the client typed.
  */
 const IP_PATTERN = /^[0-9a-fA-F:.]{3,45}$/;
 
 export function clientIpHeaders(incoming: Headers): Record<string, string> {
   if (process.env.WEB_TRUST_FORWARDED_FOR !== "true") return {};
-  const forwarded = incoming.get("x-forwarded-for");
-  const candidate = forwarded ? forwarded.split(",").pop()?.trim() : incoming.get("x-real-ip")?.trim();
+  const candidate = incoming.get("x-forwarded-for")?.split(",").pop()?.trim();
   return candidate && IP_PATTERN.test(candidate) ? { "X-Forwarded-For": candidate } : {};
+}
+
+const MAX_USER_AGENT_LENGTH = 512;
+
+/**
+ * Headers that describe the person behind a request, for calls where the
+ * API records them (login, refresh, logout: the session and audit rows).
+ * Without the User-Agent every session looked like it belonged to this
+ * server's own HTTP client ("node"), which made the device list and the
+ * token-reuse audit trail useless for telling sessions apart.
+ */
+export function clientContextHeaders(incoming: Headers): Record<string, string> {
+  // Printable ASCII only: the value is copied into an outgoing header.
+  const userAgent = (incoming.get("user-agent") ?? "").replace(/[^\x20-\x7e]/g, "").slice(0, MAX_USER_AGENT_LENGTH);
+  return { ...clientIpHeaders(incoming), ...(userAgent ? { "User-Agent": userAgent } : {}) };
 }

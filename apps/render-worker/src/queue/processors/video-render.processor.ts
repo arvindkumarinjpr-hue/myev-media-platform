@@ -17,7 +17,7 @@ import {
 } from "@myev/shared";
 import type { Prisma } from "../../../../api/generated/prisma";
 import type { WorkerConfig } from "../../config/configuration";
-import { PrismaService } from "@myev/worker-core";
+import { assertJobWorkspaceBinding, PrismaService } from "@myev/worker-core";
 import { MediaAssetWriterService } from "@myev/worker-core";
 import { MediaStorageService } from "@myev/worker-core";
 import { RENDER_ENGINE, type MaterializedAsset, type RenderEngine } from "../../render/render-engine.interface";
@@ -58,9 +58,23 @@ export class VideoRenderProcessor {
     if (!job) throw new PermanentProcessorError("VIDEO_RENDER_JOB_NOT_FOUND", "Referenced render job does not exist.");
     if (["COMPLETED", "FAILED", "TIMED_OUT"].includes(job.status)) return { videoRenderJobPublicId: job.publicId };
 
+    // Audit remediation (tenant binding): the payload only names a render
+    // job by public id. Prove it belongs to the workspace the
+    // BackgroundJob was created for before touching it — see
+    // assertJobWorkspaceBinding. Nothing is written to the row: it is not
+    // this job's to fail.
+    await assertJobWorkspaceBinding(this.prisma, context.jobId, job.workspaceId);
+
+    // Audit remediation: the claim also fixes THIS execution's identity.
+    // `attempt` and `startedAt` are pinned to known values by it, and
+    // every later write is fenced on them (see `owned` below). Matching
+    // on `attempt` as well means the row cannot have been re-queued and
+    // re-claimed between the read above and this write.
+    let startedAt = job.startedAt ?? new Date();
+    let fence: Prisma.VideoRenderJobWhereInput = { id: job.id, status: "RUNNING", backgroundJobId: context.jobId, attempt: job.attempt + 1, startedAt };
     const claimed = await this.prisma.videoRenderJob.updateMany({
-      where: { id: job.id, status: "QUEUED" },
-      data: { status: "RUNNING", startedAt: job.startedAt ?? new Date(), backgroundJobId: context.jobId, attempt: { increment: 1 } },
+      where: { id: job.id, status: "QUEUED", attempt: job.attempt },
+      data: { status: "RUNNING", startedAt, backgroundJobId: context.jobId, attempt: { increment: 1 } },
     });
     if (claimed.count === 0) {
       // Audit remediation: not QUEUED any more. If it is RUNNING under
@@ -68,15 +82,40 @@ export class VideoRenderProcessor {
       // an attempt that never reached a terminal write (worker crash, or
       // the engine-side timeout) — re-claim and run again instead of
       // reporting a false success that left the row RUNNING forever.
-      const reclaimed = await this.prisma.videoRenderJob.updateMany({ where: { id: job.id, status: "RUNNING", backgroundJobId: context.jobId }, data: { startedAt: new Date() } });
+      // The fresh `startedAt` is what takes ownership away from that
+      // earlier attempt, should it still be running.
+      startedAt = new Date();
+      fence = { id: job.id, status: "RUNNING", backgroundJobId: context.jobId, startedAt };
+      const reclaimed = await this.prisma.videoRenderJob.updateMany({ where: { id: job.id, status: "RUNNING", backgroundJobId: context.jobId }, data: { startedAt } });
       if (reclaimed.count === 0) return { videoRenderJobPublicId: job.publicId };
     }
 
-    if (!job.createdById) throw new PermanentProcessorError("VIDEO_RENDER_NO_ACTOR", "Render job has no creating user.");
+    // Audit remediation: every write below used to be an unconditional
+    // update by id. An attempt that had been replaced (see the re-claim
+    // above) could then finish late and overwrite its successor's result
+    // — COMPLETED by a stale FAILED/TIMED_OUT, or a RUNNING retry flipped
+    // back to QUEUED. A write that no longer owns the row is dropped and
+    // logged, never forced.
+    const owned = async (data: Prisma.VideoRenderJobUncheckedUpdateManyInput, what: string): Promise<boolean> => {
+      const written = await this.prisma.videoRenderJob.updateMany({ where: fence, data });
+      if (written.count === 1) return true;
+      this.logger.warn({ videoRenderJobPublicId: job.publicId, write: what }, "media.video-render.v1: this attempt no longer owns the render job — write dropped");
+      return false;
+    };
+    const terminal = (status: "FAILED" | "TIMED_OUT", errorCode: string, errorMessageSafe: string): Promise<boolean> =>
+      owned({ status, errorCode, errorMessageSafe: errorMessageSafe.slice(0, 500), completedAt: new Date() }, status);
+
+    if (!job.createdById) {
+      // Audit remediation: this used to throw straight after the claim,
+      // leaving the row RUNNING forever behind a dead-lettered job.
+      await terminal("FAILED", "VIDEO_RENDER_NO_ACTOR", "Render job has no creating user.");
+      throw new PermanentProcessorError("VIDEO_RENDER_NO_ACTOR", "Render job has no creating user.");
+    }
+    const createdById = job.createdById;
 
     const structural = validateVideoRenderInput(job.renderInputSnapshot);
     if (!structural.ok) {
-      await this.terminal(job.id, "FAILED", "VIDEO_RENDER_INPUT_INVALID", `render snapshot invalid: ${structural.errors.slice(0, 3).join("; ")}`);
+      await terminal("FAILED", "VIDEO_RENDER_INPUT_INVALID", `render snapshot invalid: ${structural.errors.slice(0, 3).join("; ")}`);
       throw new PermanentProcessorError("VIDEO_RENDER_INPUT_INVALID", "The frozen render input snapshot failed validation.");
     }
     const input = job.renderInputSnapshot as unknown as VideoRenderInputV1;
@@ -88,6 +127,13 @@ export class VideoRenderProcessor {
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), MEDIA_VIDEO_RENDER_V1_MANIFEST.timeout - 10_000);
+    // Audit remediation: also stop when the ENGINE aborts this execution
+    // (its own timeout). The local timer above normally fires first; this
+    // covers the time spent before it was armed and any future change to
+    // either limit.
+    const onEngineAbort = (): void => controller.abort();
+    if (context.signal?.aborted) controller.abort();
+    else context.signal?.addEventListener("abort", onEngineAbort, { once: true });
 
     try {
       // --- Materialize every private input asset (checkpoint §16/§28) ---
@@ -150,7 +196,7 @@ export class VideoRenderProcessor {
       const written = await this.writer.write({
         workspaceId: job.workspaceId,
         contentItemId: job.contentItemId,
-        createdById: job.createdById,
+        createdById,
         assetType: "VIDEO",
         body: result.videoBytes,
         declaredMimeType: result.mimeType,
@@ -174,9 +220,8 @@ export class VideoRenderProcessor {
         },
       });
 
-      await this.prisma.videoRenderJob.update({
-        where: { id: job.id },
-        data: {
+      const completed = await owned(
+        {
           status: "COMPLETED",
           outputMediaAssetPublicId: written.publicId,
           outputMediaAssetGroupId: written.assetGroupId,
@@ -192,8 +237,16 @@ export class VideoRenderProcessor {
           renderEngine: result.engine,
           renderEngineVersion: result.engineVersion,
           completedAt: new Date(),
-        } as Prisma.VideoRenderJobUpdateInput,
-      });
+        },
+        "COMPLETED",
+      );
+      if (!completed) {
+        // The render finished but another attempt owns the job now. Its
+        // result stands; the video asset this attempt just stored is left
+        // unreferenced (it is never linked as the job's output).
+        this.logger.warn({ videoRenderJobPublicId: job.publicId, unreferencedMediaAssetPublicId: written.publicId }, "media.video-render.v1: superseded attempt finished — output not linked");
+        return { videoRenderJobPublicId: job.publicId };
+      }
 
       this.logger.info(
         { videoRenderJobPublicId: job.publicId, outputMediaAssetPublicId: written.publicId, width: info.width, height: info.height, durationMs: info.durationMs, engine: result.engine },
@@ -203,7 +256,7 @@ export class VideoRenderProcessor {
     } catch (err) {
       clearTimeout(timer);
       if (err instanceof PermanentProcessorError) {
-        await this.terminal(job.id, "FAILED", err.errorCode, err.errorMessageSafe);
+        await terminal("FAILED", err.errorCode, err.errorMessageSafe);
         throw err;
       }
       const timedOut = controller.signal.aborted;
@@ -212,20 +265,22 @@ export class VideoRenderProcessor {
         // FR-VID-007: a transient failure re-queues (resume-not-restart —
         // a fresh attempt re-materializes and re-renders; no partial state
         // is trusted).
-        await this.prisma.videoRenderJob.update({ where: { id: job.id }, data: { status: "QUEUED", errorCode: "VIDEO_RENDER_TRANSIENT", errorMessageSafe: (err as Error).message.slice(0, 400) } });
+        //
+        // Audit remediation: the raw error text used to be stored in
+        // `errorMessageSafe`, which the API returns to the browser — and
+        // a storage/Chromium/FFmpeg error carries bucket names, object
+        // keys and local paths. The detail goes to the log; the row gets
+        // a curated message.
+        this.logger.warn({ err, videoRenderJobPublicId: job.publicId, attempt: context.attempt }, "media.video-render.v1: transient failure — re-queued");
+        await owned({ status: "QUEUED", errorCode: "VIDEO_RENDER_TRANSIENT", errorMessageSafe: "The render hit a temporary problem and is being retried." }, "QUEUED");
         throw err instanceof Error ? err : new Error("render failed");
       }
-      await this.terminal(job.id, timedOut ? "TIMED_OUT" : "FAILED", timedOut ? "VIDEO_RENDER_TIMEOUT" : "VIDEO_RENDER_FAILED", timedOut ? "The render exceeded its time limit." : "The render failed.");
+      if (!timedOut) this.logger.error({ err, videoRenderJobPublicId: job.publicId }, "media.video-render.v1: failed");
+      await terminal(timedOut ? "TIMED_OUT" : "FAILED", timedOut ? "VIDEO_RENDER_TIMEOUT" : "VIDEO_RENDER_FAILED", timedOut ? "The render exceeded its time limit." : "The render failed.");
       throw new PermanentProcessorError(timedOut ? "VIDEO_RENDER_TIMEOUT" : "VIDEO_RENDER_FAILED", timedOut ? "The render exceeded its time limit." : "The render failed.");
     } finally {
+      context.signal?.removeEventListener("abort", onEngineAbort);
       await temp.cleanup();
     }
   };
-
-  private async terminal(jobId: string, status: "FAILED" | "TIMED_OUT", errorCode: string, errorMessageSafe: string): Promise<void> {
-    await this.prisma.videoRenderJob.update({
-      where: { id: jobId },
-      data: { status, errorCode, errorMessageSafe: errorMessageSafe.slice(0, 500), completedAt: new Date() },
-    });
-  }
 }

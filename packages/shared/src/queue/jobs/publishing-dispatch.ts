@@ -31,14 +31,17 @@ export const PUBLISHING_DISPATCH_V1_MANIFEST: ProcessorManifest<PublishingDispat
   resultDto: PublishingDispatchV1Result,
   idempotent: true,
   cancelable: false,
-  // A dispatch handoff is a single, cheap, mechanical DB write (no
-  // external call) — a real failure here almost always means the target
-  // itself is in an illegal state (already dispatched, cancelled), which
-  // retrying would never fix. Non-retryable by design; a genuinely
-  // transient DB error at this scale is rare enough that the scheduler's
-  // own next-tick recovery (missed-occurrence handling) is a sufficient
-  // backstop.
-  supportsRetry: false,
+  // Audit remediation: retryable. The handler treats every illegal or
+  // terminal target state as a safe no-op (it never throws for those),
+  // so anything it DOES throw is a transient Postgres/Redis fault. This
+  // used to be non-retryable on the assumption that "the scheduler's own
+  // next tick" would recover a missed occurrence — but a one-off publish
+  // schedule is a yearless cron whose next occurrence is a year away, so
+  // one blip left the target SCHEDULED until the following year.
+  // (PublishingStaleTargetSweeper is the backstop once these attempts
+  // are exhausted.)
+  supportsRetry: true,
+  defaultRetryPolicy: { maxAttempts: 3, backoffBaseMs: 30_000 },
   timeout: 30_000,
   maximumRuntime: 30_000,
   owningModule: "publishing",

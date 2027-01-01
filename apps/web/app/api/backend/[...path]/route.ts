@@ -1,6 +1,5 @@
 import { cookies } from "next/headers";
 import { NextResponse, type NextRequest } from "next/server";
-import { backendUrl } from "../../../../lib/config";
 import {
   ACCESS_TOKEN_COOKIE,
   ACCESS_TOKEN_COOKIE_MAX_AGE_SECONDS,
@@ -8,10 +7,15 @@ import {
   REFRESH_TOKEN_COOKIE,
   REFRESH_TOKEN_COOKIE_MAX_AGE_SECONDS,
 } from "../../../../lib/auth-cookies";
+import { BACKEND_READ_TIMEOUT_MS, BACKEND_WRITE_TIMEOUT_MS, backendFailure, backendFetch } from "../../../../lib/backend-fetch";
 import { clientIpHeaders } from "../../../../lib/client-ip";
+import { areSafePathSegments } from "../../../../lib/path-segments";
+import { guardStateChangingRequest } from "../../../../lib/request-guard";
 import { refreshSession } from "../../../../lib/session-refresh";
 
-const SAFE_PATH_SEGMENT = /^[A-Za-z0-9._~-]{1,128}$/;
+function relay(backendRes: Response, payload: string): NextResponse {
+  return new NextResponse(payload, { status: backendRes.status, headers: { "Content-Type": "application/json" } });
+}
 
 /**
  * The one place the browser's own requests ever leave this app's origin.
@@ -24,72 +28,112 @@ const SAFE_PATH_SEGMENT = /^[A-Za-z0-9._~-]{1,128}$/;
  * giving up and reporting it to the client.
  */
 async function handle(request: NextRequest, path: string[]): Promise<Response> {
-  const cookieStore = await cookies();
-  const accessToken = cookieStore.get(ACCESS_TOKEN_COOKIE)?.value;
-
   // Every segment here becomes a literal path component forwarded
-  // verbatim to the backend — reject anything that isn't (`..` could
-  // otherwise be used to walk the forwarded path outside `/api/v1/*`;
-  // an empty segment can only arise from a malformed/double-slashed URL).
-  // No legitimate backend route ever needs either.
-  // Audit remediation: an allow-list, not just a "no `..`" check. A
-  // decoded segment containing "/", "\\", "?", "#", "%", "." alone, or any
-  // character outside the unreserved set could otherwise re-shape the
-  // forwarded URL (e.g. an encoded slash walking it outside the intended
-  // route). Every real backend route segment is a word or a UUID.
-  if (path.length === 0 || path.some((segment) => !SAFE_PATH_SEGMENT.test(segment) || segment === "." || segment === "..")) {
+  // verbatim to the backend — reject anything that isn't one (see
+  // lib/path-segments.ts; the same rule guards lib/server-api.ts).
+  if (!areSafePathSegments(path)) {
     return NextResponse.json({ code: "INVALID_PROXY_PATH", message: "Invalid request path." }, { status: 400 });
   }
 
+  const method = request.method;
+  const isRead = method === "GET" || method === "HEAD";
+  let body: string | undefined;
+  if (!isRead) {
+    // Same-origin, JSON-only and size-capped before anything is buffered
+    // or any cookie is used — see lib/request-guard.ts.
+    const guarded = await guardStateChangingRequest(request);
+    if (!guarded.ok) return guarded.response;
+    body = method === "DELETE" ? undefined : guarded.body;
+  }
+
+  const cookieStore = await cookies();
+  const accessToken = cookieStore.get(ACCESS_TOKEN_COOKIE)?.value;
   const targetPath = path.map(encodeURIComponent).join("/");
   const search = request.nextUrl.search;
   const workspaceId = path[0] === "workspaces" ? path[1] : undefined;
-  const method = request.method;
-  const body = method === "GET" || method === "DELETE" ? undefined : await request.text();
 
   const doFetch = (token: string) =>
-    fetch(`${backendUrl()}/api/v1/${targetPath}${search}`, {
-      method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(workspaceId ? { "X-Workspace-Id": workspaceId } : {}),
-        ...(body ? { "Content-Type": "application/json" } : {}),
-        ...clientIpHeaders(request.headers),
+    backendFetch(
+      `${targetPath}${search}`,
+      {
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(workspaceId ? { "X-Workspace-Id": workspaceId } : {}),
+          ...(body ? { "Content-Type": "application/json" } : {}),
+          ...clientIpHeaders(request.headers),
+        },
+        body,
       },
-      body,
-    });
+      isRead ? BACKEND_READ_TIMEOUT_MS : BACKEND_WRITE_TIMEOUT_MS,
+    );
 
-  // The access-token cookie's own Max-Age is set to match the backend
-  // JWT's TTL exactly (both 900s) — so once it elapses, the BROWSER
-  // itself stops sending the cookie at all; it isn't merely rejected by
-  // the backend, it's simply absent here. That must still attempt a
-  // refresh via the refresh_token cookie, exactly like a present-but-401
-  // access token does below — otherwise an actively used session with a
-  // perfectly valid, unexpired refresh_token gets thrown to /login every
-  // ~15 minutes (regression: this early-returned 401 before ever
-  // consulting refresh_token, silently defeating the refresh mechanism
-  // this route otherwise fully implements).
-  let backendRes = accessToken ? await doFetch(accessToken) : null;
+  try {
+    // The access-token cookie's own Max-Age is set to match the backend
+    // JWT's TTL exactly (both 900s) — so once it elapses, the BROWSER
+    // itself stops sending the cookie at all; it isn't merely rejected by
+    // the backend, it's simply absent here. That must still attempt a
+    // refresh via the refresh_token cookie, exactly like a present-but-401
+    // access token does below — otherwise an actively used session with a
+    // perfectly valid, unexpired refresh_token gets thrown to /login every
+    // ~15 minutes (regression: this early-returned 401 before ever
+    // consulting refresh_token, silently defeating the refresh mechanism
+    // this route otherwise fully implements).
+    const backendRes = accessToken ? await doFetch(accessToken) : null;
+    if (backendRes && backendRes.status !== 401) return relay(backendRes, await backendRes.text());
 
-  if (!backendRes || backendRes.status === 401) {
-    const refreshed = await refreshSession(cookieStore.get(REFRESH_TOKEN_COOKIE)?.value);
-    if (refreshed) {
-      backendRes = await doFetch(refreshed.accessToken);
-      const payload = await backendRes.text();
-      const response = new NextResponse(payload, { status: backendRes.status, headers: { "Content-Type": "application/json" } });
+    const refreshed = await refreshSession(cookieStore.get(REFRESH_TOKEN_COOKIE)?.value, request.headers);
+
+    if (refreshed.status === "refreshed") {
+      const retried = await doFetch(refreshed.accessToken);
+      const response = relay(retried, await retried.text());
       response.cookies.set(ACCESS_TOKEN_COOKIE, refreshed.accessToken, authCookieOptions(ACCESS_TOKEN_COOKIE_MAX_AGE_SECONDS));
       if (refreshed.refreshTokenValue) {
         response.cookies.set(REFRESH_TOKEN_COOKIE, refreshed.refreshTokenValue, authCookieOptions(REFRESH_TOKEN_COOKIE_MAX_AGE_SECONDS));
       }
       return response;
     }
-    if (!backendRes) {
-      return NextResponse.json({ code: "AUTH_TOKEN_INVALID", message: "Not signed in." }, { status: 401 });
-    }
-  }
 
-  const payload = await backendRes.text();
-  return new NextResponse(payload, { status: backendRes.status, headers: { "Content-Type": "application/json" } });
+    if (refreshed.status === "rotating") {
+      // Another request (a page navigation through middleware, or another
+      // server instance) is rotating this same refresh token right now
+      // and will hand the browser new cookies. The session is alive: say
+      // so with a code of its own so the client retries (lib/api-client.ts)
+      // instead of treating this 401 as signed out. Cookies untouched.
+      return NextResponse.json(
+        { code: "AUTH_REFRESH_IN_PROGRESS", message: "Your session is being renewed. Please try again." },
+        { status: 401 },
+      );
+    }
+
+    if (refreshed.status === "unavailable") {
+      // The backend could not be asked, so nothing is known about the
+      // session: report the outage and leave the cookies alone.
+      return NextResponse.json(
+        { code: "BACKEND_UNAVAILABLE", message: "The server could not be reached. Please try again." },
+        { status: 502 },
+      );
+    }
+
+    // Audit remediation: the backend has refused both the access token
+    // and the refresh token — the session is over (signed out elsewhere,
+    // revoked, or expired). The cookies used to be left in place, and
+    // since middleware treats the mere presence of the access cookie as
+    // "signed in" it sent /login straight back to /workspaces: the user
+    // bounced between the two until the cookie expired, up to 15 minutes.
+    // Clearing both here lets that 401 end on the sign-in form.
+    const response = backendRes
+      ? relay(backendRes, await backendRes.text())
+      : NextResponse.json({ code: "AUTH_TOKEN_INVALID", message: "Not signed in." }, { status: 401 });
+    response.cookies.delete(ACCESS_TOKEN_COOKIE);
+    response.cookies.delete(REFRESH_TOKEN_COOKIE);
+    return response;
+  } catch (error) {
+    // A stalled or unreachable backend is a clean 504/502, not a hang or
+    // an unhandled 500.
+    const failure = backendFailure(error);
+    return NextResponse.json(failure.body, { status: failure.status });
+  }
 }
 
 type RouteParams = { params: Promise<{ path: string[] }> };

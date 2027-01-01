@@ -38,15 +38,22 @@ async function importGoogleGenAI(): Promise<typeof import("@google/genai")> {
 export async function buildProductionProviders(ai: AppConfig["ai"]): Promise<AIProvider[]> {
   const providers: AIProvider[] = [];
 
+  // Audit remediation (re-audit): `maxRetries: 0` on both SDK clients. The
+  // SDKs retry twice by default; the job layer above already retries a
+  // failed execution (3 attempts, with backoff and failure classification),
+  // so leaving the SDK default multiplied the two — up to 9 provider calls
+  // and 9x the spend for one job — and hid the first failure from the
+  // layer that is supposed to classify it. openai-provider.ts documents
+  // this as the caller's responsibility.
   if (ai.openai.apiKey) {
-    providers.push(new OpenAIProvider(new OpenAI({ apiKey: ai.openai.apiKey }), { provider: "openai", model: ai.openai.model, defaults: {} }));
+    providers.push(new OpenAIProvider(new OpenAI({ apiKey: ai.openai.apiKey, maxRetries: 0 }), { provider: "openai", model: ai.openai.model, defaults: {} }));
     logger.log(`OpenAI provider configured (model: ${ai.openai.model})`);
   } else {
     logger.warn("OpenAI provider not configured — OPENAI_API_KEY is not set");
   }
 
   if (ai.anthropic.apiKey) {
-    providers.push(new AnthropicProvider(new Anthropic({ apiKey: ai.anthropic.apiKey }), { provider: "anthropic", model: ai.anthropic.model, defaults: {} }));
+    providers.push(new AnthropicProvider(new Anthropic({ apiKey: ai.anthropic.apiKey, maxRetries: 0 }), { provider: "anthropic", model: ai.anthropic.model, defaults: {} }));
     logger.log(`Anthropic provider configured (model: ${ai.anthropic.model})`);
   } else {
     logger.warn("Anthropic provider not configured — ANTHROPIC_API_KEY is not set");

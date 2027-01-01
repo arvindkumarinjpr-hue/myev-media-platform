@@ -13,6 +13,7 @@ import type {
   StorageOperationOptions,
   StorageProvider,
 } from "./storage-provider.interface";
+import { buildAttachmentContentDisposition } from "./content-disposition.util";
 
 async function streamToBuffer(stream: Readable): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -213,7 +214,7 @@ export class MinioStorageProvider implements StorageProvider, OnModuleInit {
     const command = new GetObjectCommand({
       Bucket: bucket,
       Key: input.key,
-      ResponseContentDisposition: input.downloadFilename ? `attachment; filename="${input.downloadFilename}"` : undefined,
+      ResponseContentDisposition: input.downloadFilename ? buildAttachmentContentDisposition(input.downloadFilename) : undefined,
     });
     const downloadUrl = await getSignedUrl(this.presignClient, command, { expiresIn: input.expiresInSeconds });
     return { downloadUrl, expiresAt: new Date(Date.now() + input.expiresInSeconds * 1000) };

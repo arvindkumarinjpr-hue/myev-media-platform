@@ -53,50 +53,72 @@ export class MembersService {
       throw new ForbiddenException({ code: "CANNOT_MODIFY_OWNER", message: "Transfer ownership before changing the Owner's membership." });
     }
 
-    if (dto.roleName) {
-      // No invitation or role-change endpoint may ever name Owner —
-      // ASSIGNABLE_ROLE_NAMES (validated by the DTO) already excludes it,
-      // so this is a defensive second check, not the primary enforcement.
-      const role = await this.prisma.role.findUniqueOrThrow({ where: { name: dto.roleName } });
-      await this.prisma.workspaceMember.update({ where: { id: member.id }, data: { roleId: role.id } });
-      await this.audit.record({
-        action: "WORKSPACE_MEMBER_ROLE_CHANGED",
-        actorUserId: callerUserId,
-        workspaceId,
-        entityType: "workspace_member",
-        entityId: member.publicId,
-        ipAddress: context.ipAddress,
-        afterState: { roleName: dto.roleName },
-      });
-    }
-
-    if (dto.status && dto.status !== member.status) {
+    // Audit remediation (re-audit): the role change used to be committed
+    // before the status change was even validated, so a PATCH carrying a
+    // valid role and a rejected status answered 409 yet left the new role
+    // in place. Everything is validated first, then role and status are
+    // written by ONE guarded statement inside one transaction, with their
+    // audit rows: the request either fully applies or changes nothing.
+    const statusChange = dto.status && dto.status !== member.status ? dto.status : undefined;
+    if (statusChange && member.status !== "ACTIVE" && member.status !== "SUSPENDED") {
       // Audit remediation: this route only toggles ACTIVE <-> SUSPENDED.
       // It used to write the requested status unconditionally, so a PATCH
       // could silently re-activate a REMOVED member (bypassing the
       // invitation flow) or activate one still PENDING_ACTIVATION — and it
       // recorded every change, re-activations included, as "SUSPENDED".
-      if (member.status !== "ACTIVE" && member.status !== "SUSPENDED") {
-        throw new ConflictException({
-          code: "MEMBER_STATUS_NOT_CHANGEABLE",
-          message: `A member whose status is ${member.status} cannot be suspended or re-activated here. Invite them again instead.`,
-        });
-      }
-      const changed = await this.prisma.workspaceMember.updateMany({ where: { id: member.id, status: member.status }, data: { status: dto.status } });
+      throw new ConflictException({
+        code: "MEMBER_STATUS_NOT_CHANGEABLE",
+        message: `A member whose status is ${member.status} cannot be suspended or re-activated here. Invite them again instead.`,
+      });
+    }
+    if (dto.roleName && member.status === "REMOVED") {
+      // A removed membership is history. Re-inviting creates the live role
+      // assignment; silently rewriting the role on the dead row would make
+      // that history (and any later re-activation) wrong.
+      throw new ConflictException({ code: "MEMBER_ROLE_NOT_CHANGEABLE", message: "A removed member's role cannot be changed. Invite them again instead." });
+    }
+    if (!dto.roleName && !statusChange) return;
+
+    // No invitation or role-change endpoint may ever name Owner —
+    // ASSIGNABLE_ROLE_NAMES (validated by the DTO) already excludes it,
+    // so this is a defensive second check, not the primary enforcement.
+    const role = dto.roleName ? await this.prisma.role.findUniqueOrThrow({ where: { name: dto.roleName } }) : null;
+
+    await this.prisma.$transaction(async (tx) => {
+      // Guarded on the status this request was validated against, so a
+      // concurrent suspend/remove makes the whole request a 409 instead of
+      // half-applying over it.
+      const changed = await tx.workspaceMember.updateMany({
+        where: { id: member.id, status: member.status },
+        data: { ...(role ? { roleId: role.id } : {}), ...(statusChange ? { status: statusChange } : {}) },
+      });
       if (changed.count !== 1) {
         throw new ConflictException({ code: "MEMBER_STATUS_NOT_CHANGEABLE", message: "This member was changed by another request. Reload and try again." });
       }
-      await this.audit.record({
-        action: dto.status === "SUSPENDED" ? "WORKSPACE_MEMBER_SUSPENDED" : "WORKSPACE_MEMBER_ACTIVATED",
-        actorUserId: callerUserId,
-        workspaceId,
-        entityType: "workspace_member",
-        entityId: member.publicId,
-        ipAddress: context.ipAddress,
-        beforeState: { status: member.status },
-        afterState: { status: dto.status },
-      });
-    }
+      if (role) {
+        await this.audit.recordWithinTransaction(tx, {
+          action: "WORKSPACE_MEMBER_ROLE_CHANGED",
+          actorUserId: callerUserId,
+          workspaceId,
+          entityType: "workspace_member",
+          entityId: member.publicId,
+          ipAddress: context.ipAddress,
+          afterState: { roleName: dto.roleName },
+        });
+      }
+      if (statusChange) {
+        await this.audit.recordWithinTransaction(tx, {
+          action: statusChange === "SUSPENDED" ? "WORKSPACE_MEMBER_SUSPENDED" : "WORKSPACE_MEMBER_ACTIVATED",
+          actorUserId: callerUserId,
+          workspaceId,
+          entityType: "workspace_member",
+          entityId: member.publicId,
+          ipAddress: context.ipAddress,
+          beforeState: { status: member.status },
+          afterState: { status: statusChange },
+        });
+      }
+    });
 
     await this.cache.invalidateForMembershipChange(workspaceId, member.userId);
   }

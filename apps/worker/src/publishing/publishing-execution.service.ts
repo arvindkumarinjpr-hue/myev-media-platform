@@ -1,9 +1,12 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Logger } from "@nestjs/common";
 import {
   assertPublicationTargetTransition,
-  isFacebookUploadCheckpoint,
+  isFacebookCheckpoint,
   isInstagramUploadCheckpoint,
   isYouTubeUploadCheckpoint,
+  PermanentProcessorError,
+  PUBLISHING_CHECKPOINT_CLEARED_TYPE,
+  PUBLISHING_EXECUTE_V1_MANIFEST,
   PublishingDomainError,
   PublishingProviderPermanentError,
   PublishingProviderRetryableError,
@@ -11,13 +14,15 @@ import {
   type EncryptedCredential,
   type PublishingContentPayload,
   type PublishingExecutionCallbacks,
+  type PublishingMediaReader,
   type PublishingPublishInput,
+  type PublishingPublishResult,
 } from "@myev/shared";
-import { PrismaService } from "@myev/worker-core";
+import { assertJobWorkspaceBinding, PrismaService } from "@myev/worker-core";
 import type { Prisma, PublicationTargetStatus, PublishingChannelType } from "../../../api/generated/prisma";
 import { PublishingCredentialConfigurationError, PublishingCredentialCryptoService, PublishingCredentialDecryptionError } from "./publishing-credential-crypto.service";
 import { PublishingMediaReaderService } from "./publishing-media-reader.service";
-import { PublishingProviderNotConfiguredError, PublishingProviderResolverService } from "./publishing-provider-resolver.service";
+import { PublishingProviderNotConfiguredError, PublishingProviderResolverService, type ResolvedPublishingChannelContext } from "./publishing-provider-resolver.service";
 import { PublishingReadinessService } from "./publishing-readiness.service";
 
 /**
@@ -52,7 +57,13 @@ const CHECKPOINT_TYPES: Partial<Record<PublishingChannelType, string>> = {
  */
 const CHECKPOINT_VALIDATORS: Partial<Record<PublishingChannelType, (value: unknown) => boolean>> = {
   YOUTUBE: isYouTubeUploadCheckpoint,
-  FACEBOOK: isFacebookUploadCheckpoint,
+  // Audit remediation: BOTH shapes the Facebook provider saves (the
+  // video upload checkpoint and the SOCIAL_POST_ATTEMPTED marker). With
+  // the upload-only guard a caption post's marker was judged corrupt and
+  // the retry died here with PUBLISHING_CHECKPOINT_UNRECOVERABLE instead
+  // of reaching the provider's own FACEBOOK_PUBLISH_OUTCOME_UNKNOWN path
+  // — the only one manual reconciliation can act on.
+  FACEBOOK: isFacebookCheckpoint,
   INSTAGRAM: isInstagramUploadCheckpoint,
 };
 
@@ -125,9 +136,79 @@ export type PublishingExecutionOutcome =
  */
 export const PUBLISHING_EXECUTION_STALE_AFTER_MS = 180_000;
 export const PUBLISHING_EXECUTION_INTERRUPTED = "PUBLISHING_EXECUTION_INTERRUPTED";
+/** Six heartbeats fit inside the staleness window, so a few failed heartbeat writes never make a live execution look dead. */
+export const PUBLISHING_EXECUTION_HEARTBEAT_INTERVAL_MS = 30_000;
+export const PUBLISHING_EXECUTION_SUPERSEDED = "PUBLISHING_EXECUTION_SUPERSEDED";
+export const PUBLISHING_EXECUTION_TIMED_OUT = "PUBLISHING_EXECUTION_TIMED_OUT";
+export const PUBLISHING_EXECUTION_PREPARATION_FAILED = "PUBLISHING_EXECUTION_PREPARATION_FAILED";
+export const PUBLISHING_COMPLETION_WRITE_FAILED = "PUBLISHING_COMPLETION_WRITE_FAILED";
+const COMPLETION_WRITE_ATTEMPTS = 3;
+const COMPLETION_WRITE_RETRY_DELAY_MS = 500;
+const SUPERSEDED_MESSAGE = "Another execution took over this publication target; this attempt's result was discarded.";
+
+export interface PublishingExecutionOptions {
+  /** The BackgroundJob driving this execution — when given, its workspace must be the payload's workspace (tenant binding). */
+  backgroundJobId?: string;
+  /** Aborted by the queue engine when this execution's timeout fires — see ProcessorContext.signal. */
+  signal?: AbortSignal;
+}
+
+/**
+ * Audit remediation — the identity of ONE execution, established by its
+ * own QUEUED -> PUBLISHING claim (see `execute()`). `generation` is the
+ * target's `retryCount` at that claim. Every write an execution makes
+ * after the claim is conditional on the target still being PUBLISHING at
+ * this generation, so an execution that was declared dead and replaced
+ * (a stall, an engine timeout whose handler kept running) can no longer
+ * overwrite the execution that replaced it — PUBLISHED by a stale
+ * FAILED, or the reverse.
+ */
+interface ExecutionFence {
+  targetId: string;
+  targetPublicId: string;
+  generation: number;
+}
+
+interface PreparedExecution {
+  providerContext: ResolvedPublishingChannelContext;
+  publishInput: PublishingPublishInput;
+  channelAccountPublicId: string;
+  needsMediaReader: boolean;
+}
+
+function executionTimedOutError(): PublishingProviderRetryableError {
+  return new PublishingProviderRetryableError(PUBLISHING_EXECUTION_TIMED_OUT, "The publishing attempt exceeded its time limit and was stopped. It will be retried.");
+}
+
+/**
+ * Audit remediation — how an aborted execution actually stops. Providers
+ * transfer media in chunks through this reader, so refusing the next read
+ * once the engine has aborted ends an upload at the next chunk boundary
+ * without any provider needing to know about AbortSignal. Checkpoint
+ * writes are deliberately NOT refused on abort: a provider that is about
+ * to make its one non-idempotent call must still be able to record that.
+ */
+function abortableMediaReader(reader: PublishingMediaReader, signal: AbortSignal | undefined): PublishingMediaReader {
+  if (!signal) return reader;
+  const assertNotAborted = (): void => {
+    if (signal.aborted) throw executionTimedOutError();
+  };
+  return {
+    headObject: async (mediaAssetPublicId) => {
+      assertNotAborted();
+      return reader.headObject(mediaAssetPublicId);
+    },
+    readRange: async (mediaAssetPublicId, start, end) => {
+      assertNotAborted();
+      return reader.readRange(mediaAssetPublicId, start, end);
+    },
+  };
+}
 
 @Injectable()
 export class PublishingExecutionService {
+  private readonly logger = new Logger(PublishingExecutionService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly resolver: PublishingProviderResolverService,
@@ -144,12 +225,26 @@ export class PublishingExecutionService {
    * scoped exactly like every other service in this codebase — never
    * trusting the target row's own embedded workspaceId blindly.
    */
-  async execute(workspacePublicId: string, targetPublicId: string): Promise<PublishingExecutionOutcome> {
+  async execute(workspacePublicId: string, targetPublicId: string, options: PublishingExecutionOptions = {}): Promise<PublishingExecutionOutcome> {
     const workspace = await this.prisma.workspace.findUnique({ where: { publicId: workspacePublicId }, select: { id: true } });
     if (!workspace) {
       return { kind: "permanent", errorCode: "PUBLISHING_WORKSPACE_NOT_FOUND", message: "Workspace not found." };
     }
     const workspaceId = workspace.id;
+
+    // Audit remediation (tenant binding): `workspacePublicId` arrives in
+    // the job payload. Every lookup below is scoped to it, so it must
+    // itself be proven to be the workspace the BackgroundJob being
+    // processed belongs to — otherwise a payload naming another
+    // workspace would be executed with that workspace's credentials.
+    if (options.backgroundJobId) {
+      try {
+        await assertJobWorkspaceBinding(this.prisma, options.backgroundJobId, workspaceId);
+      } catch (err) {
+        if (err instanceof PermanentProcessorError) return { kind: "permanent", errorCode: err.errorCode, message: err.errorMessageSafe };
+        throw err;
+      }
+    }
 
     const target = await this.prisma.publicationTarget.findFirst({ where: { workspaceId, publicId: targetPublicId } });
     if (!target) {
@@ -167,10 +262,10 @@ export class PublishingExecutionService {
     // transition, so this used to dead-letter the job and leave the
     // target PUBLISHING forever (no cancel, no retry, and the live-target
     // unique index blocking a fresh publication).
-    //  - Still fresh (some PublishAttempt row — including a provider
-    //    checkpoint — newer than the staleness window): another execution
-    //    may genuinely still be running. Touch nothing; ask the queue to
-    //    retry later.
+    //  - Still live (the running execution's heartbeat, or any
+    //    PublishAttempt row, is newer than the staleness window): another
+    //    execution is genuinely still running. Touch nothing; ask the
+    //    queue to retry later.
     //  - Stale: the earlier execution is dead. Record PUBLISHING ->
     //    FAILED (guarded, so only one racer wins) and fall through to the
     //    normal FAILED -> QUEUED -> PUBLISHING retry path below. Providers
@@ -206,7 +301,7 @@ export class PublishingExecutionService {
         throw err;
       }
       const prepared = await this.prisma.$transaction(async (tx) => {
-        const claimed = await tx.publicationTarget.updateMany({ where: { id: target.id, status: "FAILED" }, data: { status: "QUEUED", retryCount: { increment: 1 } } });
+        const claimed = await tx.publicationTarget.updateMany({ where: { id: target.id, status: "FAILED", retryCount }, data: { status: "QUEUED", retryCount: { increment: 1 } } });
         if (claimed.count !== 1) return false;
         await tx.publishAttempt.create({ data: { publicationTargetId: target.id, fromStatus: "FAILED", toStatus: "QUEUED", detail: { reason: "automatic_retry_preparation" } } });
         return true;
@@ -234,15 +329,118 @@ export class PublishingExecutionService {
     // Guarded claim: two concurrently delivered jobs for the same target
     // (e.g. two overlapping manual retries) must not both reach the
     // provider — only the one whose conditional update matches proceeds.
-    const claimed = await this.recordTransition(target.id, currentStatus, "PUBLISHING", { reason: "execution_started" });
+    //
+    // Audit remediation: the claim is also what gives THIS execution its
+    // identity. `retryCount` is incremented by every FAILED -> QUEUED
+    // step (here, the API's manual retry, the stale recovery above) and a
+    // target can only re-enter PUBLISHING through one, so the pair
+    // (status = PUBLISHING, retryCount = <the value claimed here>) names
+    // exactly one execution for the life of the target. Every later write
+    // this execution makes is fenced on it — see `ExecutionFence`.
+    const claimed = await this.recordTransition(target.id, currentStatus, retryCount, "PUBLISHING", { reason: "execution_started" });
     if (!claimed) {
       return { kind: "permanent", errorCode: "PUBLISHING_TARGET_CONCURRENT_EXECUTION", message: "Another execution already took over this publication target." };
     }
+    const fence: ExecutionFence = { targetId: target.id, targetPublicId: target.publicId, generation: retryCount };
 
-    const contentItem = await this.prisma.contentItem.findFirst({ where: { id: target.contentItemId, workspaceId }, select: { publicId: true, contentType: true, currentVersionId: true } });
-    const channelAccount = await this.prisma.publishingChannelAccount.findFirst({ where: { id: target.channelAccountId, workspaceId }, select: { publicId: true } });
+    // Audit remediation: everything between the claim above and the
+    // provider call is plain Postgres/storage reads. An error thrown here
+    // (a connection blip, a pool timeout) used to escape with the target
+    // left PUBLISHING — un-cancellable and un-retryable until the stale
+    // sweeper noticed minutes later. Release the claim instead: nothing
+    // external has happened yet, so PUBLISHING -> FAILED (retryable) is
+    // both truthful and immediately actionable, and the job's own retry
+    // re-enters through the normal FAILED -> QUEUED path.
+    let prepared: PreparedExecution | { outcome: PublishingExecutionOutcome };
+    try {
+      prepared = await this.prepareExecution(fence, workspaceId, target.contentItemId, target.channelAccountId);
+    } catch (err) {
+      this.logger.error({ err, publicationTargetPublicId: target.publicId }, "publish execution could not be prepared after the claim — releasing the target");
+      try {
+        return await this.failTarget(fence, PUBLISHING_EXECUTION_PREPARATION_FAILED, "The publishing attempt could not be prepared. It will be retried.", "retryable");
+      } catch (releaseErr) {
+        // The same fault is most likely still present. The target stays
+        // PUBLISHING with no heartbeat, so the stale sweeper releases it.
+        this.logger.error({ err: releaseErr, publicationTargetPublicId: target.publicId }, "releasing the claimed target also failed — the stale-target sweeper will recover it");
+        return { kind: "retryable", errorCode: PUBLISHING_EXECUTION_PREPARATION_FAILED, message: "The publishing attempt could not be prepared. It will be retried." };
+      }
+    }
+    if ("outcome" in prepared) return prepared.outcome;
+
+    const { providerContext, publishInput, channelAccountPublicId, needsMediaReader } = prepared;
+    const signal = options.signal;
+
+    // Module 9 Phase 9.5 — the seam a real, multi-request connector
+    // (YouTube's resumable upload; an OAuth refresh) uses to report
+    // state back for persistence, entirely through this process's own
+    // existing Prisma/crypto boundaries — the provider itself never
+    // touches either. mediaReader is constructed whenever there is media
+    // to read: always for VIDEO, and for any other type (a SOCIAL_POST
+    // with an attached image/reel — audit remediation: this used to be
+    // VIDEO-only, so every Instagram social post failed with
+    // *_MEDIA_READER_MISSING) once readiness resolved an artifact.
+    // WordPress (BLOG, no artifact) never reads it.
+    const callbacks: Omit<PublishingExecutionCallbacks, "onCredentialRefreshed"> = {
+      saveCheckpoint: (detail) => this.saveCheckpoint(fence, providerContext.channelType, detail),
+      clearCheckpoint: () => this.clearCheckpoint(fence, providerContext.channelType),
+      mediaReader: needsMediaReader ? abortableMediaReader(this.mediaReaderService.createReader(workspaceId), signal) : undefined,
+    };
+
+    // Audit remediation (d): ONLY the provider call is inside this try.
+    // `completeTarget` used to sit in it too, so a database error AFTER a
+    // successful external publish was caught below, classified as an
+    // unknown *provider* failure, marked retryable — and the retry
+    // published the same content a second time.
+    let result: PublishingPublishResult;
+    const stopHeartbeat = this.startHeartbeat(fence, signal);
+    try {
+      if (signal?.aborted) throw executionTimedOutError();
+      result = await this.resolver.withDecryptedCredential(workspaceId, channelAccountPublicId, (decryptedCredential, decryptedVersion) =>
+        providerContext.provider.publish(publishInput, decryptedCredential, {
+          ...callbacks,
+          // Bound to the exact stored credential just decrypted, so a
+          // refresh is only written back if the user has not reconnected
+          // the channel meanwhile — see DecryptedCredentialVersion.
+          onCredentialRefreshed: (newCredential, tokenExpiresAt) => this.resolver.persistRefreshedCredential(workspaceId, channelAccountPublicId, newCredential, tokenExpiresAt, decryptedVersion),
+        }),
+      );
+    } catch (err) {
+      stopHeartbeat();
+      if (err instanceof PublishingProviderPermanentError) {
+        return this.failTarget(fence, err.errorCode, err.message, "permanent");
+      }
+      if (err instanceof PublishingProviderRetryableError) {
+        return this.failTarget(fence, err.errorCode, err.message, "retryable");
+      }
+      // An unclassified error from the provider (or from credential
+      // decryption) is treated as retryable — never permanently failing
+      // a target over a genuinely transient/unknown fault — but its
+      // message is never persisted verbatim (see failTarget's own doc
+      // comment on sanitization).
+      this.logger.error({ err, publicationTargetPublicId: target.publicId }, "provider call failed with an unclassified error");
+      return this.failTarget(fence, "PUBLISHING_PROVIDER_UNKNOWN_ERROR", "The provider call failed unexpectedly.", "retryable");
+    } finally {
+      stopHeartbeat();
+    }
+
+    // The external publish HAS happened. From here on nothing may turn
+    // this execution into a retry: a failure to record it is logged with
+    // the external id and reported as permanent, never as retryable.
+    return this.recordPublished(fence, result);
+  }
+
+  /**
+   * Audit remediation — everything a claimed execution needs before it
+   * may call the provider. Returns `{ outcome }` when the execution must
+   * stop here (the target has already been moved to FAILED by the guarded
+   * `failTarget`); throws only for an unexpected infrastructure error,
+   * which `execute()` turns into a clean release of the claim.
+   */
+  private async prepareExecution(fence: ExecutionFence, workspaceId: string, contentItemId: string, channelAccountId: string): Promise<PreparedExecution | { outcome: PublishingExecutionOutcome }> {
+    const contentItem = await this.prisma.contentItem.findFirst({ where: { id: contentItemId, workspaceId }, select: { publicId: true, contentType: true, currentVersionId: true } });
+    const channelAccount = await this.prisma.publishingChannelAccount.findFirst({ where: { id: channelAccountId, workspaceId }, select: { publicId: true } });
     if (!contentItem || !channelAccount) {
-      return this.failTarget(target.id, "PUBLISHING_TARGET_REFERENCE_MISSING", "The content item or channel account this target refers to no longer exists.", "permanent");
+      return { outcome: await this.failTarget(fence, "PUBLISHING_TARGET_REFERENCE_MISSING", "The content item or channel account this target refers to no longer exists.", "permanent") };
     }
 
     // Execution-time readiness (Part O): always recomputed immediately
@@ -255,7 +453,7 @@ export class PublishingExecutionService {
     const readinessResult = await this.readiness.evaluateReadiness(workspaceId, contentItem.publicId, channelAccount.publicId);
     if (!readinessResult.ready) {
       const reason = readinessResult.blockingReasons[0] ?? "NOT_READY";
-      return this.failTarget(target.id, `READINESS_${reason}`, `Execution-time readiness check failed: ${reason}.`, "permanent");
+      return { outcome: await this.failTarget(fence, `READINESS_${reason}`, `Execution-time readiness check failed: ${reason}.`, "permanent") };
     }
 
     // BLOG publishing content (Part I): resolved here, mechanically, from
@@ -272,16 +470,16 @@ export class PublishingExecutionService {
     if (contentItem.contentType === "BLOG") {
       content = (await this.resolveBlogPublishingContentPayload(contentItem.currentVersionId)) ?? undefined;
       if (!content) {
-        return this.failTarget(target.id, "PUBLISHING_BLOG_CONTENT_UNRESOLVABLE", "The blog's publishing content could not be resolved at execution time.", "permanent");
+        return { outcome: await this.failTarget(fence, "PUBLISHING_BLOG_CONTENT_UNRESOLVABLE", "The blog's publishing content could not be resolved at execution time.", "permanent") };
       }
     }
 
-    let providerContext;
+    let providerContext: PreparedExecution["providerContext"];
     try {
       providerContext = await this.resolver.resolveChannelContext(workspaceId, channelAccount.publicId);
     } catch (err) {
       if (err instanceof PublishingProviderNotConfiguredError) {
-        return this.failTarget(target.id, "PUBLISHING_PROVIDER_NOT_CONFIGURED", err.message, "permanent");
+        return { outcome: await this.failTarget(fence, "PUBLISHING_PROVIDER_NOT_CONFIGURED", err.message, "permanent") };
       }
       throw err;
     }
@@ -294,14 +492,14 @@ export class PublishingExecutionService {
     // redelivered BullMQ attempt for the SAME generation (a transient
     // dispatch-layer redelivery, not a domain retry) produces the exact
     // same token.
-    const operationToken = `publishing:${target.publicId}:attempt:${retryCount}`;
+    const operationToken = `publishing:${fence.targetPublicId}:attempt:${fence.generation}`;
     // Module 9 Phase 9.5 — the most recent checkpoint ANY earlier
     // attempt generation of this SAME target saved (target-scoped, not
     // attempt-scoped — mirrors WordPress's own reconciliation-marker
     // scoping exactly, and for the identical reason: a manual retry
     // mints a new operationToken/generation, but "does an in-progress
     // upload already exist" is a fact about the target, not the attempt).
-    const checkpointResult = await this.loadPriorCheckpoint(target.id, providerContext.channelType);
+    const checkpointResult = await this.loadPriorCheckpoint(fence.targetId, providerContext.channelType);
     if (checkpointResult.outcome === "unusable") {
       // A checkpoint row exists for this target but could not be safely
       // recovered. Blocking here — before any provider call — is the
@@ -311,12 +509,14 @@ export class PublishingExecutionService {
       // duplicate external video. This requires human intervention (a
       // key-configuration problem or genuine tampering), not a blind
       // automatic retry, so it is classified permanent.
-      return this.failTarget(
-        target.id,
-        "PUBLISHING_CHECKPOINT_UNRECOVERABLE",
-        "A prior upload checkpoint exists for this target but could not be safely decrypted or validated; refusing to start a new upload to avoid creating a duplicate.",
-        "permanent",
-      );
+      return {
+        outcome: await this.failTarget(
+          fence,
+          "PUBLISHING_CHECKPOINT_UNRECOVERABLE",
+          "A prior upload checkpoint exists for this target but could not be safely decrypted or validated; refusing to start a new upload to avoid creating a duplicate.",
+          "permanent",
+        ),
+      };
     }
     const priorCheckpoint = checkpointResult.outcome === "valid" ? checkpointResult.detail : undefined;
     const publishInput: PublishingPublishInput = {
@@ -327,46 +527,73 @@ export class PublishingExecutionService {
       operationToken,
       priorCheckpoint,
     };
+    return { providerContext, publishInput, channelAccountPublicId: channelAccount.publicId, needsMediaReader: contentItem.contentType === "VIDEO" || publishInput.artifact !== undefined };
+  }
 
-    // Module 9 Phase 9.5 — the seam a real, multi-request connector
-    // (YouTube's resumable upload; an OAuth refresh) uses to report
-    // state back for persistence, entirely through this process's own
-    // existing Prisma/crypto boundaries — the provider itself never
-    // touches either. mediaReader is constructed whenever there is media
-    // to read: always for VIDEO, and for any other type (a SOCIAL_POST
-    // with an attached image/reel — audit remediation: this used to be
-    // VIDEO-only, so every Instagram social post failed with
-    // *_MEDIA_READER_MISSING) once readiness resolved an artifact.
-    // WordPress (BLOG, no artifact) never reads it.
-    const callbacks: PublishingExecutionCallbacks = {
-      saveCheckpoint: (detail) => this.saveCheckpoint(target.id, providerContext.channelType, detail),
-      onCredentialRefreshed: (newCredential, tokenExpiresAt) => this.resolver.persistRefreshedCredential(workspaceId, channelAccount.publicId, newCredential, tokenExpiresAt),
-      mediaReader: contentItem.contentType === "VIDEO" || publishInput.artifact !== undefined ? this.mediaReaderService.createReader(workspaceId) : undefined,
-    };
+  /**
+   * Audit remediation (c) — liveness for an execution that is busy
+   * inside one long provider call. A multi-minute YouTube/Instagram
+   * upload writes no PublishAttempt row while it runs, so "no attempt row
+   * in the staleness window" used to declare a healthy upload dead and
+   * start a second one beside it. The heartbeat bumps the target's own
+   * `updatedAt` (no new column, no extra history rows), which
+   * `recoverInterruptedExecution` and the stale sweeper both read.
+   *
+   * It is fenced like every other write here, and it deliberately STOPS
+   * when the engine aborts this execution (or, with no signal, after the
+   * job type's maximum runtime): an execution that has been told to stop
+   * and still has not finished within the staleness window must be
+   * recoverable, not kept "alive" forever by its own timer.
+   */
+  private startHeartbeat(fence: ExecutionFence, signal: AbortSignal | undefined): () => void {
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      if (signal?.aborted || Date.now() - startedAt > PUBLISHING_EXECUTE_V1_MANIFEST.maximumRuntime) {
+        clearInterval(timer);
+        return;
+      }
+      this.prisma.publicationTarget
+        .updateMany({ where: { id: fence.targetId, status: "PUBLISHING", retryCount: fence.generation }, data: { updatedAt: new Date() } })
+        .catch((err: unknown) => this.logger.warn({ err, publicationTargetPublicId: fence.targetPublicId }, "publish execution heartbeat write failed"));
+    }, PUBLISHING_EXECUTION_HEARTBEAT_INTERVAL_MS);
+    timer.unref();
+    return () => clearInterval(timer);
+  }
 
-    try {
-      const result = await this.resolver.withDecryptedCredential(workspaceId, channelAccount.publicId, (decryptedCredential) =>
-        providerContext.provider.publish(publishInput, decryptedCredential, callbacks),
-      );
-      await this.completeTarget(target.id, result);
-      return { kind: "success", externalContentId: result.externalContentId, externalUrl: result.externalUrl };
-    } catch (err) {
-      if (err instanceof PublishingProviderPermanentError) {
-        await this.failTarget(target.id, err.errorCode, err.message, "permanent");
-        return { kind: "permanent", errorCode: err.errorCode, message: err.message };
+  /**
+   * Audit remediation — records a publish that has ALREADY happened
+   * externally. Retries the (fenced) write a few times across a transient
+   * database fault; if it still cannot be written, the outcome is
+   * permanent and the target is left PUBLISHING for the stale sweeper —
+   * never retryable, which would send the same content out again. The
+   * providers' own checkpoint/operation-token reconciliation is what
+   * protects the later manual retry.
+   */
+  private async recordPublished(fence: ExecutionFence, result: PublishingPublishResult): Promise<PublishingExecutionOutcome> {
+    const success: PublishingExecutionOutcome = { kind: "success", externalContentId: result.externalContentId, externalUrl: result.externalUrl };
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= COMPLETION_WRITE_ATTEMPTS; attempt += 1) {
+      try {
+        const written = await this.completeTarget(fence, result);
+        if (written === "superseded") {
+          this.logger.error(
+            { publicationTargetPublicId: fence.targetPublicId, generation: fence.generation, externalContentId: result.externalContentId },
+            "a superseded publish execution finished externally — its result was NOT recorded because another execution now owns the target; check the channel for a duplicate",
+          );
+        } else if (written === "recovered") {
+          this.logger.warn({ publicationTargetPublicId: fence.targetPublicId, externalContentId: result.externalContentId }, "a publish execution that had been declared interrupted finished successfully — target recorded PUBLISHED");
+        }
+        return success;
+      } catch (err) {
+        lastError = err;
+        if (attempt < COMPLETION_WRITE_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, COMPLETION_WRITE_RETRY_DELAY_MS));
       }
-      if (err instanceof PublishingProviderRetryableError) {
-        await this.failTarget(target.id, err.errorCode, err.message, "retryable");
-        return { kind: "retryable", errorCode: err.errorCode, message: err.message };
-      }
-      // An unclassified error from the provider (or from credential
-      // decryption) is treated as retryable — never permanently failing
-      // a target over a genuinely transient/unknown fault — but its
-      // message is never persisted verbatim (see failTarget's own doc
-      // comment on sanitization).
-      await this.failTarget(target.id, "PUBLISHING_PROVIDER_UNKNOWN_ERROR", "The provider call failed unexpectedly.", "retryable");
-      return { kind: "retryable", errorCode: "PUBLISHING_PROVIDER_UNKNOWN_ERROR", message: "The provider call failed unexpectedly." };
     }
+    this.logger.error(
+      { err: lastError, publicationTargetPublicId: fence.targetPublicId, externalContentId: result.externalContentId, externalUrl: result.externalUrl ?? null },
+      "the content was published externally but the result could not be recorded — NOT retrying, to avoid a duplicate post",
+    );
+    return { kind: "permanent", errorCode: PUBLISHING_COMPLETION_WRITE_FAILED, message: "The content was published but the result could not be recorded." };
   }
 
   /**
@@ -406,9 +633,26 @@ export class PublishingExecutionService {
     const row = await this.prisma.publishAttempt.findFirst({
       where: { publicationTargetId: targetId, fromStatus: "PUBLISHING", toStatus: "PUBLISHING" },
       orderBy: { occurredAt: "desc" },
-      select: { detail: true },
+      select: { detail: true, occurredAt: true },
     });
     if (row?.detail === undefined || row?.detail === null) return { outcome: "none" };
+
+    // Audit remediation: the newest row is the "cleared" marker — the
+    // external publish every earlier checkpoint guarded is known not to
+    // have happened (a definite provider rejection, or an operator's
+    // "confirm not published"). Start fresh. See
+    // PUBLISHING_CHECKPOINT_CLEARED_TYPE's own doc comment.
+    if (typeof row.detail === "object" && !Array.isArray(row.detail) && (row.detail as Record<string, unknown>).checkpointType === PUBLISHING_CHECKPOINT_CLEARED_TYPE) return { outcome: "none" };
+    // `occurredAt` has millisecond resolution, so a checkpoint and the
+    // marker that clears it can carry the same timestamp and the query
+    // above may have returned either. A marker is only ever written
+    // AFTER the checkpoint it clears (the reverse order would need a
+    // whole new execution inside one millisecond), so on a tie the
+    // marker wins.
+    const clearedAtSameInstant = await this.prisma.publishAttempt.count({
+      where: { publicationTargetId: targetId, fromStatus: "PUBLISHING", toStatus: "PUBLISHING", occurredAt: row.occurredAt, detail: { path: ["checkpointType"], equals: PUBLISHING_CHECKPOINT_CLEARED_TYPE } },
+    });
+    if (clearedAtSameInstant > 0) return { outcome: "none" };
 
     if (!isEncryptedCheckpointEnvelope(row.detail) || row.detail.checkpointType !== CHECKPOINT_TYPES[channelType]) return { outcome: "unusable" };
 
@@ -442,23 +686,74 @@ export class PublishingExecutionService {
    * still-in-progress attempt. `fromStatus === toStatus === "PUBLISHING"`
    * is the one, deliberate marker `loadPriorCheckpoint()` looks for.
    */
-  private async saveCheckpoint(targetId: string, channelType: PublishingChannelType, detail: Record<string, unknown>): Promise<void> {
+  private async saveCheckpoint(fence: ExecutionFence, channelType: PublishingChannelType, detail: Record<string, unknown>): Promise<void> {
     const checkpointType = CHECKPOINT_TYPES[channelType];
     if (!checkpointType) return; // A channel with no checkpoint convention (WordPress) calling this would be a provider bug, not a reason to persist an unclassified envelope.
     const envelope: EncryptedCheckpointEnvelope = { checkpointType, encrypted: this.crypto.encrypt(detail) };
-    await this.prisma.publishAttempt.create({ data: { publicationTargetId: targetId, fromStatus: "PUBLISHING", toStatus: "PUBLISHING", detail: envelope as unknown as Prisma.InputJsonValue } });
+    await this.writeCheckpointRow(fence, envelope as unknown as Prisma.InputJsonValue);
   }
 
-  /** PUBLISHING -> PUBLISHED, with the provider's own (already-safe, no-secrets) result summary recorded on the PublishAttempt row. */
-  private async completeTarget(targetId: string, result: { externalContentId: string; externalUrl?: string }): Promise<void> {
+  /** Audit remediation — the worker half of `PublishingExecutionCallbacks.clearCheckpoint`: appends the plain "cleared" marker `loadPriorCheckpoint()` treats as "no checkpoint". */
+  private async clearCheckpoint(fence: ExecutionFence, channelType: PublishingChannelType): Promise<void> {
+    if (!CHECKPOINT_TYPES[channelType]) return;
+    await this.writeCheckpointRow(fence, { checkpointType: PUBLISHING_CHECKPOINT_CLEARED_TYPE, reason: "provider_definite_rejection" });
+  }
+
+  /**
+   * Audit remediation — checkpoint rows are target-scoped and "newest
+   * wins", so a superseded execution still writing them would corrupt
+   * what the execution that replaced it resumes from. The fenced touch
+   * (which doubles as a heartbeat) makes the write conditional on this
+   * execution still owning the target; losing it throws, which is also
+   * what stops the superseded provider call — before its next step, e.g.
+   * before Facebook's non-idempotent post.
+   */
+  private async writeCheckpointRow(fence: ExecutionFence, detail: Prisma.InputJsonValue): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
-      await tx.publicationTarget.update({
-        where: { id: targetId },
-        data: { status: "PUBLISHED", publishedAt: new Date(), externalContentId: result.externalContentId, externalUrl: result.externalUrl ?? null },
+      const owned = await tx.publicationTarget.updateMany({ where: { id: fence.targetId, status: "PUBLISHING", retryCount: fence.generation }, data: { updatedAt: new Date() } });
+      if (owned.count !== 1) throw new PublishingProviderPermanentError(PUBLISHING_EXECUTION_SUPERSEDED, SUPERSEDED_MESSAGE);
+      await tx.publishAttempt.create({ data: { publicationTargetId: fence.targetId, fromStatus: "PUBLISHING", toStatus: "PUBLISHING", detail } });
+    });
+  }
+
+  /**
+   * PUBLISHING -> PUBLISHED, with the provider's own (already-safe,
+   * no-secrets) result summary recorded on the PublishAttempt row.
+   *
+   * Audit remediation — fenced (see `ExecutionFence`); this used to be an
+   * unconditional update by id. Three outcomes:
+   *  - "completed": this execution still owned the target.
+   *  - "recovered": the stale sweeper had already declared THIS execution
+   *    interrupted (FAILED / PUBLISHING_EXECUTION_INTERRUPTED, same
+   *    generation, nobody has retried yet) but it did finish. The post
+   *    exists, so the truthful state is PUBLISHED — leaving it FAILED
+   *    "safe to retry" would invite a duplicate. Still a conditional
+   *    write: a retry that claims the target first wins.
+   *  - "superseded": another generation owns the target, or it was
+   *    cancelled. Nothing is written.
+   */
+  private async completeTarget(fence: ExecutionFence, result: PublishingPublishResult): Promise<"completed" | "recovered" | "superseded"> {
+    return this.prisma.$transaction(async (tx) => {
+      const published = { status: "PUBLISHED" as const, publishedAt: new Date(), externalContentId: result.externalContentId, externalUrl: result.externalUrl ?? null };
+      const detail = { externalContentId: result.externalContentId, externalUrl: result.externalUrl ?? null };
+
+      const completed = await tx.publicationTarget.updateMany({ where: { id: fence.targetId, status: "PUBLISHING", retryCount: fence.generation }, data: published });
+      if (completed.count === 1) {
+        await tx.publishAttempt.create({ data: { publicationTargetId: fence.targetId, fromStatus: "PUBLISHING", toStatus: "PUBLISHED", detail: detail as Prisma.InputJsonValue } });
+        return "completed";
+      }
+
+      const recovered = await tx.publicationTarget.updateMany({
+        where: { id: fence.targetId, status: "FAILED", retryCount: fence.generation, lastErrorCode: PUBLISHING_EXECUTION_INTERRUPTED },
+        data: { ...published, lastErrorCode: null, lastErrorMessageSafe: null },
       });
-      await tx.publishAttempt.create({
-        data: { publicationTargetId: targetId, fromStatus: "PUBLISHING", toStatus: "PUBLISHED", detail: { externalContentId: result.externalContentId, externalUrl: result.externalUrl ?? null } as Prisma.InputJsonValue },
-      });
+      if (recovered.count === 1) {
+        await tx.publishAttempt.create({
+          data: { publicationTargetId: fence.targetId, fromStatus: "FAILED", toStatus: "PUBLISHED", detail: { ...detail, reason: "interrupted_execution_completed" } as Prisma.InputJsonValue },
+        });
+        return "recovered";
+      }
+      return "superseded";
     });
   }
 
@@ -485,20 +780,35 @@ export class PublishingExecutionService {
    * failures never, by themselves, revoke or otherwise change the
    * channel account's connection state. Deferred, not forgotten.
    */
-  private async failTarget(targetId: string, errorCode: string, message: string, classification: "retryable" | "permanent"): Promise<PublishingExecutionOutcome> {
-    await this.prisma.$transaction(async (tx) => {
-      await tx.publicationTarget.update({ where: { id: targetId }, data: { status: "FAILED", lastErrorCode: errorCode, lastErrorMessageSafe: message } });
-      await tx.publishAttempt.create({
-        data: { publicationTargetId: targetId, fromStatus: "PUBLISHING", toStatus: "FAILED", detail: { errorCode, classification } as Prisma.InputJsonValue },
+  private async failTarget(fence: ExecutionFence, errorCode: string, message: string, classification: "retryable" | "permanent"): Promise<PublishingExecutionOutcome> {
+    // Audit remediation — fenced (see `ExecutionFence`); this used to be
+    // an unconditional update by id, so a stale execution failing late
+    // overwrote a newer execution's PUBLISHED with FAILED.
+    const written = await this.prisma.$transaction(async (tx) => {
+      const failed = await tx.publicationTarget.updateMany({
+        where: { id: fence.targetId, status: "PUBLISHING", retryCount: fence.generation },
+        data: { status: "FAILED", lastErrorCode: errorCode, lastErrorMessageSafe: message },
       });
+      if (failed.count !== 1) return false;
+      await tx.publishAttempt.create({
+        data: { publicationTargetId: fence.targetId, fromStatus: "PUBLISHING", toStatus: "FAILED", detail: { errorCode, classification } as Prisma.InputJsonValue },
+      });
+      return true;
     });
+    if (!written) {
+      // Not this execution's target any more. Permanent, so the job that
+      // drove this superseded execution is not retried on top of the
+      // execution that replaced it.
+      this.logger.warn({ publicationTargetPublicId: fence.targetPublicId, generation: fence.generation, errorCode }, "a superseded publish execution failed — its outcome was discarded");
+      return { kind: "permanent", errorCode: PUBLISHING_EXECUTION_SUPERSEDED, message: SUPERSEDED_MESSAGE };
+    }
     return { kind: classification, errorCode, message };
   }
 
-  /** Returns false (writing nothing) when the target was no longer in `fromStatus` — i.e. another execution won the claim. */
-  private async recordTransition(targetId: string, fromStatus: PublicationTargetStatus, toStatus: "PUBLISHING", detail: Record<string, unknown>): Promise<boolean> {
+  /** Returns false (writing nothing) when the target was no longer in `fromStatus` at `generation` — i.e. another execution won the claim. */
+  private async recordTransition(targetId: string, fromStatus: PublicationTargetStatus, generation: number, toStatus: "PUBLISHING", detail: Record<string, unknown>): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
-      const claimed = await tx.publicationTarget.updateMany({ where: { id: targetId, status: fromStatus }, data: { status: toStatus } });
+      const claimed = await tx.publicationTarget.updateMany({ where: { id: targetId, status: fromStatus, retryCount: generation }, data: { status: toStatus } });
       if (claimed.count !== 1) return false;
       await tx.publishAttempt.create({ data: { publicationTargetId: targetId, fromStatus, toStatus, detail: detail as Prisma.InputJsonValue } });
       return true;
@@ -508,18 +818,28 @@ export class PublishingExecutionService {
   /**
    * Audit remediation — shared by `execute()`'s re-entry path and
    * PublishingStaleTargetSweeper. Decides whether a PUBLISHING target's
-   * earlier execution is dead (no PublishAttempt activity — transitions
-   * or provider checkpoints — inside the staleness window) and, if so,
-   * moves it PUBLISHING -> FAILED with a curated, retryable error.
+   * earlier execution is dead and, if so, moves it PUBLISHING -> FAILED
+   * with a curated, retryable error.
+   *
+   * "Alive" is either signal inside the staleness window: the running
+   * execution's heartbeat on the target's own `updatedAt` (see
+   * `startHeartbeat` — a long upload writes no PublishAttempt row), or
+   * any PublishAttempt row (a transition or a provider checkpoint). The
+   * FAILED write repeats the `updatedAt` condition, so a heartbeat that
+   * lands between the read and the write keeps the execution alive
+   * rather than being overwritten.
    */
   async recoverInterruptedExecution(targetId: string, now: Date): Promise<"recovered" | "in_progress" | "lost_race"> {
     const cutoff = new Date(now.getTime() - PUBLISHING_EXECUTION_STALE_AFTER_MS);
+    const current = await this.prisma.publicationTarget.findUnique({ where: { id: targetId }, select: { status: true, updatedAt: true } });
+    if (!current || current.status !== "PUBLISHING") return "lost_race";
+    if (current.updatedAt > cutoff) return "in_progress";
     const lastActivity = await this.prisma.publishAttempt.findFirst({ where: { publicationTargetId: targetId }, orderBy: { occurredAt: "desc" }, select: { occurredAt: true } });
     if (lastActivity && lastActivity.occurredAt > cutoff) return "in_progress";
 
     const recovered = await this.prisma.$transaction(async (tx) => {
       const claimed = await tx.publicationTarget.updateMany({
-        where: { id: targetId, status: "PUBLISHING" },
+        where: { id: targetId, status: "PUBLISHING", updatedAt: { lte: cutoff } },
         data: { status: "FAILED", lastErrorCode: PUBLISHING_EXECUTION_INTERRUPTED, lastErrorMessageSafe: "The previous publishing attempt was interrupted before it finished. It is safe to retry." },
       });
       if (claimed.count !== 1) return false;
@@ -528,6 +848,10 @@ export class PublishingExecutionService {
       });
       return true;
     });
-    return recovered ? "recovered" : "lost_race";
+    if (recovered) return "recovered";
+    // Lost the guarded write: either a heartbeat landed (still running)
+    // or someone else moved the target on.
+    const after = await this.prisma.publicationTarget.findUnique({ where: { id: targetId }, select: { status: true } });
+    return after?.status === "PUBLISHING" ? "in_progress" : "lost_race";
   }
 }

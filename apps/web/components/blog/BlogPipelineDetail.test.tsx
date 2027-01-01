@@ -3,16 +3,20 @@ import userEvent from "@testing-library/user-event";
 import { BlogPipelineDetail } from "./BlogPipelineDetail";
 import { SessionProvider } from "../../contexts/session-context";
 import { mockResponse } from "../../lib/test-mock-response";
+import { withQueryClient } from "../../lib/test-query";
 import { briefArtifact, draftArtifact, outlineArtifact, pipeline, routeFetch, scoreFeedback, seoArtifact, testWorkspace } from "./blogTestFixtures";
 import type { BlogPipeline } from "../../lib/types";
 
 jest.mock("next/navigation", () => ({ useRouter: () => ({ push: jest.fn() }) }));
 
 function renderDetail(permissions: string[]) {
+  // The screen polls through TanStack Query, so it needs a client — a fresh one per render.
   return render(
-    <SessionProvider value={{ workspace: testWorkspace, permissions }}>
-      <BlogPipelineDetail workspaceId="ws-1" itemId="blog-1" />
-    </SessionProvider>,
+    withQueryClient(
+      <SessionProvider value={{ workspace: testWorkspace, permissions }}>
+        <BlogPipelineDetail workspaceId="ws-1" itemId="blog-1" />
+      </SessionProvider>,
+    ),
   );
 }
 
@@ -193,27 +197,203 @@ describe("BlogPipelineDetail", () => {
     expect(screen.getByRole("heading", { name: "Review & publish", level: 2 })).toBeInTheDocument();
   });
 
-  it("schedules a poll while a stage is generating and schedules none once every stage is terminal", async () => {
-    const generating = pipeline({ brief: { status: "GENERATING", aiJobPublicId: "j", artifact: null, approvedAt: null, failureReason: null } });
-    jest.spyOn(global, "fetch").mockImplementation(routeFetch({ "blog-1/score": null, "blog-1": generating }));
-    const setTimeoutSpy = jest.spyOn(global, "setTimeout");
+  // Ported with the move to TanStack Query. This used to assert that a
+  // setTimeout(…, 2500) had been scheduled — an implementation detail of
+  // the hand-rolled timer. It now asserts the behaviour: a generating
+  // pipeline is fetched again every 2.5s, a terminal one never is.
+  it("polls while a stage is generating and not at all once every stage is terminal", async () => {
+    jest.useFakeTimers();
+    try {
+      const pipelineGets = (mock: jest.Mock) => mock.mock.calls.filter(([url]) => String(url).endsWith("/blog/blog-1")).length;
+      const generating = pipeline({ brief: { status: "GENERATING", aiJobPublicId: "j", artifact: null, approvedAt: null, failureReason: null } });
+      const busyFetch = routeFetch({ "blog-1/score": null, "blog-1": generating });
+      jest.spyOn(global, "fetch").mockImplementation(busyFetch);
 
-    const { unmount } = renderDetail(["BLOG_VIEW"]);
-    await screen.findByText(/Generating the brief/i);
-    // a follow-up poll is scheduled while the brief is still generating
-    expect(setTimeoutSpy.mock.calls.some(([, ms]) => ms === 2500)).toBe(true);
-    unmount();
-    setTimeoutSpy.mockClear();
+      const { unmount } = renderDetail(["BLOG_VIEW"]);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText(/Generating the brief/i)).toBeInTheDocument();
+      expect(pipelineGets(busyFetch)).toBe(1);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(2_400);
+      });
+      expect(pipelineGets(busyFetch)).toBe(1);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(200);
+      });
+      expect(pipelineGets(busyFetch)).toBe(2);
+      unmount();
 
-    const terminal = pipeline({
-      brief: { status: "APPROVED", aiJobPublicId: "j", artifact: briefArtifact, approvedAt: "x", failureReason: null },
-      outline: { status: "APPROVED", aiJobPublicId: "j", artifact: outlineArtifact, approvedAt: "x", failureReason: null },
-      contentItem: { publicId: "blog-1", title: "T", contentType: "BLOG", status: "IN_PROGRESS" },
+      const terminal = pipeline({
+        brief: { status: "APPROVED", aiJobPublicId: "j", artifact: briefArtifact, approvedAt: "x", failureReason: null },
+        outline: { status: "APPROVED", aiJobPublicId: "j", artifact: outlineArtifact, approvedAt: "x", failureReason: null },
+        contentItem: { publicId: "blog-1", title: "T", contentType: "BLOG", status: "IN_PROGRESS" },
+      });
+      const idleFetch = routeFetch({ "blog-1/score": null, "blog-1": terminal });
+      jest.spyOn(global, "fetch").mockImplementation(idleFetch);
+      renderDetail(["BLOG_VIEW"]);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("home ev charging")).toBeInTheDocument();
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(30_000);
+      });
+      expect(pipelineGets(idleFetch)).toBe(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  describe("audit remediation — polling survives a failed request", () => {
+    it("REGRESSION: one failed poll does not leave the article on “Generating…” forever", async () => {
+      jest.useFakeTimers();
+      try {
+        const generating = pipeline({ brief: { status: "GENERATING", aiJobPublicId: "j", artifact: null, approvedAt: null, failureReason: null } });
+        const ready = pipeline({ brief: { status: "READY", aiJobPublicId: "j", artifact: briefArtifact, approvedAt: null, failureReason: null } });
+        let gets = 0;
+        const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+          const url = input.toString();
+          if (url.includes("/score")) return mockResponse({ data: null });
+          gets += 1;
+          if (gets === 1) return mockResponse({ data: generating });
+          if (gets === 2) throw new TypeError("Failed to fetch");
+          return mockResponse({ data: ready });
+        });
+        jest.spyOn(global, "fetch").mockImplementation(fetchMock as unknown as typeof fetch);
+
+        renderDetail(ALL);
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(0);
+        });
+        expect(screen.getByText(/Generating the brief/i)).toBeInTheDocument();
+
+        // The next poll fails: the page stays, with a non-blocking notice.
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(2_600);
+        });
+        expect(screen.getByText(/Connection problem — retrying automatically/)).toBeInTheDocument();
+        expect(screen.getByText(/Generating the brief/i)).toBeInTheDocument();
+
+        // …and polling goes on (backed off), picks up the finished brief, and the notice goes.
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(5_100);
+        });
+        expect(screen.getByText("home ev charging")).toBeInTheDocument();
+        expect(screen.queryByText(/Connection problem/)).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Approve brief" })).toBeInTheDocument();
+      } finally {
+        jest.useRealTimers();
+      }
     });
-    jest.spyOn(global, "fetch").mockImplementation(routeFetch({ "blog-1/score": null, "blog-1": terminal }));
-    renderDetail(["BLOG_VIEW"]);
-    await waitFor(() => expect(screen.getByText("home ev charging")).toBeInTheDocument());
-    expect(setTimeoutSpy.mock.calls.some(([, ms]) => ms === 2500)).toBe(false);
-    setTimeoutSpy.mockRestore();
+
+    it("an article that cannot be loaded at all (404) shows the error with a Retry, not an endless spinner", async () => {
+      let fail = true;
+      const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+        const url = input.toString();
+        if (url.includes("/score")) return mockResponse({ data: null });
+        return fail ? mockResponse({ code: "CONTENT_NOT_FOUND", message: "Article not found." }, 404) : mockResponse({ data: pipeline() });
+      });
+      jest.spyOn(global, "fetch").mockImplementation(fetchMock as unknown as typeof fetch);
+      renderDetail(ALL);
+
+      expect(await screen.findByText("Article not found.")).toBeInTheDocument();
+      fail = false;
+      await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(await screen.findByRole("heading", { name: "Home EV charging guide", level: 1 })).toBeInTheDocument();
+    });
+  });
+
+  describe("audit remediation — one action at a time", () => {
+    function deferred<T>() {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((r) => (resolve = r));
+      return { promise, resolve };
+    }
+
+    it("REGRESSION: while Approve is in flight, Reject (and every other action) is disabled and cannot be sent", async () => {
+      const inReview = pipeline({ contentItem: { publicId: "blog-1", title: "T", contentType: "BLOG", status: "REVIEW" }, currentStage: "IN_REVIEW" });
+      const approved = pipeline({ contentItem: { publicId: "blog-1", title: "T", contentType: "BLOG", status: "APPROVED" }, currentStage: "APPROVED" });
+      const approveCall = deferred<Response>();
+      const posts: string[] = [];
+      const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input.toString();
+        if (init?.method === "POST") {
+          posts.push(url);
+          if (url.endsWith("/approve")) return approveCall.promise;
+          return mockResponse({ data: inReview });
+        }
+        if (url.includes("/score")) return mockResponse({ data: scoreFeedback() });
+        return mockResponse({ data: inReview });
+      });
+      jest.spyOn(global, "fetch").mockImplementation(fetchMock as unknown as typeof fetch);
+
+      renderDetail(ALL);
+      await userEvent.type(await screen.findByLabelText(/Comment/), "needs work");
+      const approve = screen.getByRole("button", { name: "Approve" });
+      const reject = screen.getByRole("button", { name: "Reject" });
+      expect(reject).toBeEnabled();
+
+      await userEvent.click(approve);
+
+      expect(approve).toHaveAttribute("aria-busy", "true");
+      expect(reject).toBeDisabled();
+      expect(reject).not.toHaveAttribute("aria-busy");
+      // Every other action button on the page is disabled too.
+      for (const button of screen.getAllByRole("button", { name: /Regenerate|Generate|Run|Re-run|Approve|Reject|Submit/ })) expect(button).toBeDisabled();
+
+      await userEvent.click(reject);
+      expect(posts.filter((u) => u.endsWith("/reject"))).toHaveLength(0);
+      expect(posts.filter((u) => u.endsWith("/approve"))).toHaveLength(1);
+
+      await act(async () => {
+        approveCall.resolve(mockResponse({ data: approved }));
+        await approveCall.promise;
+      });
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument());
+    });
+
+    it("a double click on a paid generation sends it once", async () => {
+      const generating = pipeline({ brief: { status: "GENERATING", aiJobPublicId: "j", artifact: null, approvedAt: null, failureReason: null } });
+      const generateCall = deferred<Response>();
+      let generateCalls = 0;
+      const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input.toString();
+        if (init?.method === "POST" && url.endsWith("/brief")) {
+          generateCalls += 1;
+          return generateCall.promise;
+        }
+        if (url.includes("/score")) return mockResponse({ data: null });
+        return mockResponse({ data: pipeline() });
+      });
+      jest.spyOn(global, "fetch").mockImplementation(fetchMock as unknown as typeof fetch);
+
+      renderDetail(ALL);
+      const generate = await screen.findByRole("button", { name: "Generate brief" });
+      await userEvent.dblClick(generate);
+      expect(generateCalls).toBe(1);
+
+      await act(async () => {
+        generateCall.resolve(mockResponse({ data: generating }));
+        await generateCall.promise;
+      });
+      expect(await screen.findByText(/Generating the brief/i)).toBeInTheDocument();
+    });
+
+    it("buttons come back after a failed action, with the error shown", async () => {
+      const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input.toString();
+        if (init?.method === "POST") return mockResponse({ code: "AI_PROVIDER_ERROR", message: "The provider is unavailable." }, 503);
+        if (url.includes("/score")) return mockResponse({ data: null });
+        return mockResponse({ data: pipeline() });
+      });
+      jest.spyOn(global, "fetch").mockImplementation(fetchMock as unknown as typeof fetch);
+
+      renderDetail(ALL);
+      await userEvent.click(await screen.findByRole("button", { name: "Generate brief" }));
+      expect(await screen.findByText("The provider is unavailable.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Generate brief" })).toBeEnabled();
+    });
   });
 });

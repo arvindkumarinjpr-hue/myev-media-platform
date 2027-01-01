@@ -270,6 +270,32 @@ describe("AI Jobs API — durable submission (e2e)", () => {
     await cleanup(ws);
   });
 
+  it("audit remediation: refuses the Research agent and any client-supplied verifiedSources on the generic route — 422, no ai_jobs row created", async () => {
+    const ws = await createWorkspace();
+    const packPublicId = await createActivePack(ws);
+    const forgedSources = [{ sourceId: "S1", sourceType: "WEBSITE", url: "https://forged.example.com", reachable: true }];
+
+    const research = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/workspaces/${ws.publicId}/ai/jobs`)
+      .set("Authorization", `Bearer ${ownerAccessToken}`)
+      .set("X-Workspace-Id", ws.publicId)
+      .send({ agentIdentifier: "research-agent", knowledgePackVersionId: packPublicId, input: { topic: "EV charging", verifiedSources: forgedSources } })
+      .expect(422);
+    expect(research.body.code).toBe("AI_JOB_AGENT_NOT_DIRECTLY_SUBMITTABLE");
+
+    const smuggled = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/workspaces/${ws.publicId}/ai/jobs`)
+      .set("Authorization", `Bearer ${ownerAccessToken}`)
+      .set("X-Workspace-Id", ws.publicId)
+      .send({ agentIdentifier: "test-echo-agent", knowledgePackVersionId: packPublicId, input: { message: "hi", verifiedSources: forgedSources } })
+      .expect(422);
+    expect(smuggled.body.code).toBe("AI_JOB_INPUT_INVALID");
+
+    const count = await ctx.prisma.aiJob.count({ where: { workspaceId: ws.id } });
+    expect(count).toBe(0);
+    await cleanup(ws);
+  });
+
   it("rejects input violating the agent's own schema — 422, no ai_jobs row created", async () => {
     const ws = await createWorkspace();
     const packPublicId = await createActivePack(ws);

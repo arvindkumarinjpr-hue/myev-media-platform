@@ -76,7 +76,7 @@ export function assertContentPublishEligible(input: {
 
 // PENDING -> SCHEDULED | QUEUED | CANCELLED
 // SCHEDULED -> QUEUED | CANCELLED
-// QUEUED -> PUBLISHING | CANCELLED
+// QUEUED -> PUBLISHING | CANCELLED | FAILED (dispatch failure only)
 // PUBLISHING -> PUBLISHED | FAILED
 // FAILED -> QUEUED (an explicit, deliberate retry only) | CANCELLED
 // PUBLISHED, CANCELLED -- both terminal, no further transition.
@@ -89,7 +89,12 @@ export function assertContentPublishEligible(input: {
 const ALLOWED_TARGET_TRANSITIONS: Record<PublicationTargetStatus, PublicationTargetStatus[]> = {
   PENDING: ["SCHEDULED", "QUEUED", "CANCELLED"],
   SCHEDULED: ["QUEUED", "CANCELLED"],
-  QUEUED: ["PUBLISHING", "CANCELLED"],
+  // QUEUED -> FAILED is the dispatch-failure edge only (audit
+  // remediation): a target that was moved to QUEUED but whose execution
+  // job could not be handed to the queue (or died before ever claiming
+  // the target) must become visibly FAILED and retryable rather than
+  // wait in QUEUED forever. No provider call has happened on this edge.
+  QUEUED: ["PUBLISHING", "CANCELLED", "FAILED"],
   PUBLISHING: ["PUBLISHED", "FAILED"],
   FAILED: ["QUEUED", "CANCELLED"],
   PUBLISHED: [],
@@ -165,6 +170,24 @@ export function assertOrdinaryRetryAllowed(status: PublicationTargetStatus, last
     );
   }
 }
+
+/**
+ * Audit remediation — the `PublishAttempt.detail.checkpointType` of the
+ * plain (non-secret, unencrypted) marker row that SUPERSEDES every
+ * earlier provider checkpoint of a target. A checkpoint is append-only
+ * history (`PUBLISHING -> PUBLISHING` rows, newest wins), so the only way
+ * to make a later attempt start fresh is to append a newer row saying so.
+ * Written in exactly two situations, both of which establish that the
+ * external publish did NOT happen: the provider received a definite
+ * rejection for its non-idempotent call, or an operator confirmed "not
+ * published" through manual reconciliation. Shared here because the API
+ * (reconciliation) writes it and the worker (checkpoint load) reads it.
+ */
+export const PUBLISHING_CHECKPOINT_CLEARED_TYPE = "CHECKPOINT_CLEARED";
+
+/** The curated codes a target is FAILED with when its execution job never reached a worker (see the QUEUED -> FAILED edge above). Both are ordinary, retryable failures. */
+export const PUBLISHING_DISPATCH_FAILED = "PUBLISHING_DISPATCH_FAILED";
+export const PUBLISHING_DISPATCH_LOST = "PUBLISHING_DISPATCH_LOST";
 
 // The statuses the live-target DB uniqueness invariant (the Phase 9.1
 // migration's hand-written partial unique index on publication_targets)

@@ -1,5 +1,5 @@
 import { Injectable, NotFoundException } from "@nestjs/common";
-import { assertReconciliationEligible, isReconciliationRequired } from "@myev/shared";
+import { assertReconciliationEligible, isReconciliationRequired, PUBLISHING_CHECKPOINT_CLEARED_TYPE } from "@myev/shared";
 import { Prisma, type PublicationTarget } from "../../../generated/prisma";
 import { PrismaService } from "../../prisma/prisma.service";
 import { AuditService } from "../audit/audit.service";
@@ -54,6 +54,8 @@ function isValidExternalUrlShape(url: string): boolean {
  *    two separate actions: this one only clears the block; the
  *    operator's own subsequent (now-unblocked) call to the ordinary
  *    retry endpoint is what actually queues it.
+ *    It also supersedes the provider's attempt checkpoint, so that retry
+ *    really does start fresh (audit remediation — see the method body).
  */
 @Injectable()
 export class PublishingReconciliationService {
@@ -138,6 +140,25 @@ export class PublishingReconciliationService {
           fromStatus: "FAILED",
           toStatus: "FAILED",
           detail: { reason: "manual_reconciliation_confirmed_not_published", note: input.note, resolvedBy: actorUserId } as Prisma.InputJsonValue,
+        },
+      });
+      // Audit remediation: clearing `lastErrorCode` alone did not make
+      // the retry work. The provider's own attempt checkpoint (Facebook's
+      // "post attempted" marker; Instagram's already-published container
+      // id) is still the newest checkpoint row, so the unblocked retry
+      // was handed it again and failed with the very same
+      // reconciliation-required error — a loop with no exit. The
+      // operator has just confirmed nothing was published, which is
+      // exactly the fact that checkpoint was guarding, so it is
+      // superseded here: the worker treats a newest row of this type as
+      // "no checkpoint" (see PUBLISHING_CHECKPOINT_CLEARED_TYPE). History
+      // stays append-only — the original checkpoint row is untouched.
+      await tx.publishAttempt.create({
+        data: {
+          publicationTargetId: target.id,
+          fromStatus: "PUBLISHING",
+          toStatus: "PUBLISHING",
+          detail: { checkpointType: PUBLISHING_CHECKPOINT_CLEARED_TYPE, reason: "manual_reconciliation_confirmed_not_published" } as Prisma.InputJsonValue,
         },
       });
       await this.audit.recordWithinTransaction(tx, {

@@ -90,13 +90,31 @@ export class MediaJobSubmissionService {
       },
     });
 
-    const backgroundJob = await this.backgroundJobs.enqueue({
-      workspaceId: input.workspaceId,
-      jobType: JOB_TYPE_BY_OPERATION[input.operation],
-      payload: { mediaJobPublicId: job.publicId },
-      correlationId: input.correlationId,
-      createdByUserId: input.actorUserInternalId,
-    });
+    // Audit remediation: the domain row above is already committed
+    // QUEUED. If the enqueue throws (Redis down, a validation fault), no
+    // job will ever pick it up, and it used to stay QUEUED forever. Mark
+    // it FAILED so the caller's error is matched by a visible state they
+    // can act on. Guarded on "still QUEUED and never linked
+    // to a job", so a row a worker has claimed is never touched; a crash
+    // before this line is covered by the worker's DomainJobOrphanSweeper.
+    let backgroundJob: Awaited<ReturnType<BackgroundJobsService["enqueue"]>>;
+    try {
+      backgroundJob = await this.backgroundJobs.enqueue({
+        workspaceId: input.workspaceId,
+        jobType: JOB_TYPE_BY_OPERATION[input.operation],
+        payload: { mediaJobPublicId: job.publicId },
+        correlationId: input.correlationId,
+        createdByUserId: input.actorUserInternalId,
+      });
+    } catch (error) {
+      await this.prisma.mediaJob
+        .updateMany({
+          where: { id: job.id, status: "QUEUED", backgroundJobId: null },
+          data: { status: "FAILED", errorCode: "JOB_ENQUEUE_FAILED", errorMessageSafe: "This job could not be queued. Please try again.", completedAt: new Date() },
+        })
+        .catch(() => undefined);
+      throw error;
+    }
 
     const linked = await this.prisma.mediaJob.update({ where: { id: job.id }, data: { backgroundJobId: backgroundJob.id } });
     return { job: linked, deduplicated: false };

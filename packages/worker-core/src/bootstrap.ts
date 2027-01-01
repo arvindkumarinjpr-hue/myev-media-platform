@@ -2,7 +2,7 @@ import "reflect-metadata";
 import { NestFactory } from "@nestjs/core";
 import type { INestApplicationContext } from "@nestjs/common";
 import { Logger } from "nestjs-pino";
-import { assertProductionSecrets, type ShutdownOutcomeTracker } from "@myev/shared";
+import { assertProductionSecrets, findProductionConfigWarnings, type ShutdownOutcomeTracker } from "@myev/shared";
 import { SHUTDOWN_TRACKER } from "./shutdown/shutdown.module";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -20,6 +20,14 @@ export async function bootstrapWorker(appModule: NestAppModule, serviceName: str
   // Audit remediation: fail fast on missing / placeholder secrets in
   // production. Workers sign no tokens, so no JWT secret is required here.
   assertProductionSecrets(process.env, ["credentialEncryptionKey", "database"]);
+  // Non-fatal: weak production settings — and missing storage keys, which
+  // both workers need but which stay a warning so an existing deployment
+  // is never stopped from booting by this check — are logged, never
+  // thrown (see findProductionConfigWarnings). Raw console output, like
+  // APPLICATION_READY below — the Nest logger does not exist yet.
+  for (const warning of findProductionConfigWarnings(process.env, ["credentialEncryptionKey", "database", "storage", "redis"])) {
+    console.warn(JSON.stringify({ event: "PRODUCTION_CONFIG_WARNING", service: serviceName, warning }));
+  }
   const shutdownSignals: NodeJS.Signals[] = ["SIGTERM", "SIGINT"];
   let shuttingDown = false;
   // eslint-disable-next-line prefer-const

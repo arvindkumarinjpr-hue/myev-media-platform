@@ -992,6 +992,12 @@ model MediaAsset {
   @@index([assetGroupId])
   @@index([status])
   @@index([workspaceId, verifiedChecksumSha256])
+  // Audit remediation: FK to content_items was unindexed ("media of this
+  // content item" lookups).
+  @@index([contentItemId])
+  // Audit remediation: the workspace media list is `WHERE workspace_id = ?
+  // ORDER BY created_at DESC`.
+  @@index([workspaceId, createdAt])
   @@map("media_assets")
 }
 
@@ -1055,32 +1061,32 @@ model ContentItem {
   archivedAt DateTime? @map("archived_at")
   deletedAt  DateTime? @map("deleted_at")
 
-  versions              ContentVersion[]     @relation("ContentItemVersions")
-  reviewEvents          ContentReviewEvent[]
-  mediaAssets           MediaAsset[]         @relation("MediaAssetContentItem")
-  mediaJobs             MediaJob[]           @relation("MediaJobContentItem")
-  videoRenderJobs       VideoRenderJob[]     @relation("VideoRenderJobContentItem")
-  contentScores         ContentScore[]
-  seoReports            SeoReport[]
-  blogArticle           BlogArticle?
-  videoScript           VideoScript?
+  versions               ContentVersion[]     @relation("ContentItemVersions")
+  reviewEvents           ContentReviewEvent[]
+  mediaAssets            MediaAsset[]         @relation("MediaAssetContentItem")
+  mediaJobs              MediaJob[]           @relation("MediaJobContentItem")
+  videoRenderJobs        VideoRenderJob[]     @relation("VideoRenderJobContentItem")
+  contentScores          ContentScore[]
+  seoReports             SeoReport[]
+  blogArticle            BlogArticle?
+  videoScript            VideoScript?
   // Module 10 Phase 10.1: this item AS a social post (0 or 1, when its
   // own contentType is SOCIAL_POST), and every social post repurposed
   // FROM this item (0 or many, when this item is itself an eligible
   // BLOG/VIDEO source) — two distinct named relations, same pattern as
   // internalLinksAsSource/internalLinksAsTarget above.
-  socialPost            SocialPost?  @relation("SocialPostItem")
-  socialPostsSourcedHere SocialPost[] @relation("SocialPostSource")
+  socialPost             SocialPost?          @relation("SocialPostItem")
+  socialPostsSourcedHere SocialPost[]         @relation("SocialPostSource")
   // Module 8 Phase 8.1: an item can appear as either side of an
   // InternalLink — two distinct named relations, same pattern as
   // BlogArticle.createdBy/updatedBy both pointing at User.
-  internalLinksAsSource InternalLink[]       @relation("InternalLinkSource")
-  internalLinksAsTarget InternalLink[]       @relation("InternalLinkTarget")
+  internalLinksAsSource  InternalLink[]       @relation("InternalLinkSource")
+  internalLinksAsTarget  InternalLink[]       @relation("InternalLinkTarget")
   // Module 9 Phase 9.1: a content item may be the subject of multiple
   // Publication rows over time (e.g. a failed publication followed by a
   // later retry publication) — never a 1:1, same reasoning as versions/
   // reviewEvents above.
-  publications          Publication[]
+  publications           Publication[]
 
   // Workspace-safe composite FK target for content_review_events'
   // contentItemId relation.
@@ -1094,6 +1100,9 @@ model ContentItem {
   @@index([seriesId])
   @@index([status])
   @@index([contentType])
+  // Audit remediation: the workspace content list is `WHERE workspace_id
+  // = ? ORDER BY created_at DESC`.
+  @@index([workspaceId, createdAt])
   @@map("content_items")
 }
 
@@ -1489,6 +1498,9 @@ model ScheduledJob {
   @@index([workspaceId])
   @@index([enabled])
   @@index([jobType])
+  // Audit remediation: the scheduler tick's claim query is `WHERE enabled
+  // AND next_run_at <= now() ORDER BY next_run_at`, run every tick.
+  @@index([enabled, nextRunAt])
   @@map("scheduled_jobs")
 }
 
@@ -1926,6 +1938,10 @@ model AiJob {
   @@index([status, createdAt])
   @@index([knowledgePackId])
   @@index([correlationId])
+  // Audit remediation: AiJobSubmissionService.findMany() lists a
+  // workspace's jobs newest-first, optionally for one agent.
+  @@index([workspaceId, createdAt])
+  @@index([workspaceId, agentName, createdAt])
   @@map("ai_jobs")
 }
 
@@ -2976,6 +2992,9 @@ model Publication {
   // publication relation below.
   @@unique([id, workspaceId])
   @@index([workspaceId, contentItemId])
+  // Audit remediation: the publications list is `WHERE workspace_id = ?
+  // ORDER BY requested_at DESC`.
+  @@index([workspaceId, requestedAt])
   @@map("publications")
 }
 
@@ -3039,6 +3058,10 @@ model PublicationTarget {
   // BackgroundJobHistory (see that model's own doc comment).
   @@index([workspaceId, contentItemId, status])
   @@index([workspaceId, channelAccountId, status])
+  // Audit remediation: the composite FK to publications had no index, so
+  // every "targets of this publication" load (publication list/detail
+  // include) and every FK check scanned the table.
+  @@index([publicationId, workspaceId])
   @@map("publication_targets")
 }
 
