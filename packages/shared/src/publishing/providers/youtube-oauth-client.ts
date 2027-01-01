@@ -17,10 +17,17 @@ const DEFAULT_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 const DEFAULT_AUTHORIZATION_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
 const DEFAULT_TIMEOUT_MS = 15_000;
 
-// Module 9 Phase 9.6's own least-privilege research finding, reused
-// verbatim here (Phase 9.7 does not re-derive scope requirements) — the
-// one scope YouTubeChannelProvider's resumable upload needs.
-export const YOUTUBE_OAUTH_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"];
+// Two scopes, each for one call this codebase actually makes:
+//
+// - `youtube.upload`: YouTubeChannelProvider's resumable upload (Module 9
+//   Phase 9.6's least-privilege finding).
+// - `youtube.readonly`: fetchYouTubeChannelIdentity() below, the
+//   `channels.list?mine=true` read that every connect performs to learn
+//   which channel was linked. Google does not accept `youtube.upload` for
+//   that method, so with the upload scope alone the first real connect
+//   failed after consent ("Connection failed") and no account was ever
+//   created. Read-only is the narrowest scope that method accepts.
+export const YOUTUBE_OAUTH_SCOPES = ["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube.readonly"];
 
 export interface YouTubeOAuthClientOptions {
   clientId: string;

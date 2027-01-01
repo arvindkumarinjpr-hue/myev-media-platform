@@ -12,7 +12,9 @@ describe("buildYouTubeAuthorizationUrl", () => {
     expect(parsed.searchParams.get("client_id")).toBe("client-1");
     expect(parsed.searchParams.get("redirect_uri")).toBe("https://app.example/callback");
     expect(parsed.searchParams.get("state")).toBe("opaque-state-1");
-    expect(parsed.searchParams.get("scope")).toBe("https://www.googleapis.com/auth/youtube.upload");
+    // Both are required: upload to publish, readonly for the channel
+    // identity read (channels.list) that every connect performs.
+    expect(parsed.searchParams.get("scope")).toBe("https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly");
   });
 });
 

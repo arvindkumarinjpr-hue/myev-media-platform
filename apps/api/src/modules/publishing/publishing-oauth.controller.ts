@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Post, Query, Res, UseGuards } from "@nestjs/common";
+import { Body, Controller, Get, HttpException, Logger, Post, Query, Res, UseGuards } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import type { Response } from "express";
 import { CurrentWorkspace } from "../../common/decorators/current-workspace.decorator";
@@ -73,8 +73,25 @@ export class PublishingOAuthCallbackController {
     private readonly config: ConfigService<AppConfig, true>,
   ) {}
 
+  private readonly logger = new Logger(PublishingOAuthCallbackController.name);
+
   private appUrl(): string {
     return this.config.get("appUrl", { infer: true });
+  }
+
+  /**
+   * Every callback failure ends in the same redirect, so this is the
+   * only trace of why. Logs the application error code (e.g.
+   * PUBLISHING_OAUTH_STATE_INVALID) or the error class name — never the
+   * query string, the code or the state.
+   */
+  private logCallbackFailure(provider: "youtube" | "meta", error: unknown): void {
+    let errorCode: string | undefined;
+    if (error instanceof HttpException) {
+      const body = error.getResponse();
+      if (typeof body === "object" && body !== null && typeof (body as { code?: unknown }).code === "string") errorCode = (body as { code: string }).code;
+    }
+    this.logger.warn({ msg: "Publishing OAuth callback failed", provider, errorCode, errorName: error instanceof Error ? error.name : typeof error });
   }
 
   @Get("youtube/callback")
@@ -82,7 +99,8 @@ export class PublishingOAuthCallbackController {
     try {
       const { workspacePublicId } = await this.oauth.handleYouTubeCallback(code ?? "", state ?? "");
       res.redirect(`${this.appUrl()}/workspaces/${workspacePublicId}/publishing/accounts?connected=youtube`);
-    } catch {
+    } catch (error) {
+      this.logCallbackFailure("youtube", error);
       res.redirect(`${this.appUrl()}/publishing/oauth-error?provider=youtube`);
     }
   }
@@ -92,7 +110,8 @@ export class PublishingOAuthCallbackController {
     try {
       const { workspacePublicId, discoveryToken } = await this.oauth.handleMetaCallback(code ?? "", state ?? "");
       res.redirect(`${this.appUrl()}/workspaces/${workspacePublicId}/publishing/accounts/connect/meta?discoveryToken=${encodeURIComponent(discoveryToken)}`);
-    } catch {
+    } catch (error) {
+      this.logCallbackFailure("meta", error);
       res.redirect(`${this.appUrl()}/publishing/oauth-error?provider=meta`);
     }
   }
