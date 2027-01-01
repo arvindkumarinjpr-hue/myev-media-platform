@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, UnprocessableEntityException } from "@nestjs/common";
+import { Injectable, Logger, NotFoundException, UnprocessableEntityException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import {
   buildMetaAuthorizationUrl,
@@ -38,6 +38,29 @@ export class PublishingOAuthService {
     private readonly accounts: PublishingAccountsService,
   ) {}
 
+  private readonly logger = new Logger(PublishingOAuthService.name);
+
+  /**
+   * The callback answers every failure with the same redirect to the
+   * "Connection failed" page, on purpose (nothing about the cause is
+   * shown to an unauthenticated browser). Without a log line that left
+   * no way to tell a refused scope from an expired code from a network
+   * fault. This records WHICH step failed and the provider client's own
+   * reason.
+   *
+   * Only the two provider-client error classes have their message
+   * logged: both are written to carry a fixed description plus an HTTP
+   * status and never a code, token or secret. Anything else is logged
+   * by class name alone.
+   */
+  private logConnectFailure(provider: "youtube" | "meta", step: string, error: unknown): void {
+    const name = error instanceof Error ? error.name : typeof error;
+    const reasonCode = error instanceof Error && typeof (error as { reasonCode?: unknown }).reasonCode === "string" ? (error as { reasonCode?: string }).reasonCode : undefined;
+    const safeToDescribe = name === "YouTubeOAuthExchangeError" || name === "YouTubeIdentityLookupError";
+    const detail = safeToDescribe && error instanceof Error ? error.message : undefined;
+    this.logger.warn({ msg: "Publishing OAuth connect failed", provider, step, errorName: name, reasonCode, detail });
+  }
+
   private publishingConfig() {
     return this.config.get("publishing", { infer: true });
   }
@@ -75,14 +98,16 @@ export class PublishingOAuthService {
     let tokens;
     try {
       tokens = await exchangeYouTubeAuthorizationCode(code, p.oauth.youtubeRedirectUri, clientOptions);
-    } catch {
+    } catch (error) {
+      this.logConnectFailure("youtube", "token-exchange", error);
       throw new UnprocessableEntityException({ code: PUBLISHING_ERRORS.PUBLISHING_OAUTH_EXCHANGE_FAILED, message: "Failed to complete the YouTube connection. Please try connecting again." });
     }
 
     let identity;
     try {
       identity = await fetchYouTubeChannelIdentity(tokens.accessToken, { apiBaseUrl: p.oauth.youtubeApiBaseUrl });
-    } catch {
+    } catch (error) {
+      this.logConnectFailure("youtube", "channel-identity", error);
       throw new UnprocessableEntityException({ code: PUBLISHING_ERRORS.PUBLISHING_OAUTH_EXCHANGE_FAILED, message: "Connected to Google, but could not read the YouTube channel's identity." });
     }
 
