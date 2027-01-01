@@ -120,5 +120,8 @@ export const BLOG_OUTLINE_AGENT_V1: AgentDefinition<BlogOutlineAgentInput, BlogO
   // No frozen FRD §21.1 figure for outline generation — documented
   // implementation default, under the ai.execute.v1 manifest ceiling.
   timeoutMs: 120_000,
-  executionPolicy: { maxAttempts: 3 },
+  // Audit remediation: an explicit output budget. Without one every agent
+  // fell back to the provider default (2048 tokens), which truncates
+  // long-form output mid-JSON.
+  executionPolicy: { maxAttempts: 3, generationDefaults: { maxTokens: 4096 } },
 };

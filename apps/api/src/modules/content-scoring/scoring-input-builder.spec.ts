@@ -90,3 +90,38 @@ describe("ScoringInputBuilder", () => {
     expect(JSON.stringify(builder.build(item, NO_KP))).toBe(JSON.stringify(builder.build(item, NO_KP)));
   });
 });
+
+describe("audit remediation — blog pipeline scoring target", () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { readBlogPipelineScoringTarget } = require("./content-scoring.service") as typeof import("./content-scoring.service");
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { ScoringInputBuilder: Builder } = require("./scoring-input-builder") as typeof import("./scoring-input-builder");
+  const PACK_ID = "3f2b1c9e-8a47-4d1b-9c55-0a1b2c3d4e5f";
+
+  it("reads the brief's keywords and the pinned pack id from pipeline metadata", () => {
+    const target = readBlogPipelineScoringTarget({
+      blogPipeline: { knowledgePackVersionId: PACK_ID, brief: { artifact: { primaryKeyword: " ev home charger ", secondaryKeywords: ["wallbox", "", 7, "level 2 charger"] } } },
+    });
+    expect(target).toEqual({ knowledgePackPublicId: PACK_ID, primaryKeyword: "ev home charger", secondaryKeywords: ["wallbox", "level 2 charger"] });
+  });
+
+  it.each([null, undefined, "x", {}, { blogPipeline: null }, { blogPipeline: { knowledgePackVersionId: "not-a-uuid", brief: { artifact: null } } }])("yields an empty target for %p", (metadata) => {
+    expect(readBlogPipelineScoringTarget(metadata)).toEqual({ secondaryKeywords: [] });
+  });
+
+  it("scores against the item's own primary keyword, not the pack's first keyword", () => {
+    const input = new Builder().build(
+      { contentType: "BLOG", title: "EV home charger guide", currentVersionBody: { text: "An EV home charger guide." } },
+      { active: true, keywords: ["electric scooter", "EV Home Charger"], brandTerms: [] },
+      { primaryKeyword: "ev home charger", secondaryKeywords: ["wallbox"] },
+    );
+    expect(input.primaryKeyword).toBe("ev home charger");
+    expect(input.targetKeywords).toEqual(["ev home charger", "wallbox", "electric scooter"]);
+  });
+
+  it("is unchanged for a non-pipeline item (pack's first keyword)", () => {
+    const input = new Builder().build({ contentType: "BLOG", title: "t", currentVersionBody: {} }, { active: true, keywords: ["electric scooter", "ev"], brandTerms: [] });
+    expect(input.primaryKeyword).toBe("electric scooter");
+    expect(input.targetKeywords).toEqual(["electric scooter", "ev"]);
+  });
+});

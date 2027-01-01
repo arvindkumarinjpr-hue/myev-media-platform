@@ -133,5 +133,8 @@ export const VIDEO_BRIEF_AGENT_V1: AgentDefinition<VideoBriefAgentInput, VideoBr
   // implementation default (matches the Blog brief/outline agents), well
   // under the ai.execute.v1 manifest ceiling.
   timeoutMs: 120_000,
-  executionPolicy: { maxAttempts: 3 },
+  // Audit remediation: an explicit output budget. Without one every agent
+  // fell back to the provider default (2048 tokens), which truncates
+  // long-form output mid-JSON.
+  executionPolicy: { maxAttempts: 3, generationDefaults: { maxTokens: 4096 } },
 };

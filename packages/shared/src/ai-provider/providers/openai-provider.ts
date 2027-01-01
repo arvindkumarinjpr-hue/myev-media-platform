@@ -1,5 +1,5 @@
 import type OpenAI from "openai";
-import { AIProviderError, AIProviderErrorCode } from "../ai-provider-error";
+import { AIProviderError, AIProviderErrorCode, assertOutputNotTruncated } from "../ai-provider-error";
 import type { AIModelCapability, AIProvider } from "../ai-provider.interface";
 import type { AIRequest } from "../ai-request";
 import type { AIResponse } from "../ai-response";
@@ -54,6 +54,8 @@ export class OpenAIProvider implements AIProvider {
 
     const choice = completion.choices[0];
     const rawText = choice?.message?.content ?? "";
+    const finishReason = mapFinishReason(choice?.finish_reason);
+    assertOutputNotTruncated(finishReason, this.id, settings.maxTokens);
     const output = request.outputFormat === "json" && request.structuredOutputSchema ? ((await parseStructuredOutput(rawText, request.structuredOutputSchema, this.id)) as Record<string, unknown>) : rawText;
 
     return {
@@ -67,7 +69,7 @@ export class OpenAIProvider implements AIProvider {
         tokensTotal: completion.usage?.total_tokens ?? 0,
       },
       executionTimeMs: Date.now() - startedAt,
-      finishReason: mapFinishReason(choice?.finish_reason),
+      finishReason,
       correlationId: request.correlationId,
     };
   }

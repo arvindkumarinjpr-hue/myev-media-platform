@@ -1,5 +1,5 @@
 import type { GoogleGenAI } from "@google/genai";
-import { AIProviderError, AIProviderErrorCode } from "../ai-provider-error";
+import { AIProviderError, AIProviderErrorCode, assertOutputNotTruncated } from "../ai-provider-error";
 import type { AIModelCapability, AIProvider } from "../ai-provider.interface";
 import type { AIRequest } from "../ai-request";
 import type { AIResponse } from "../ai-response";
@@ -42,6 +42,8 @@ export class GeminiProvider implements AIProvider {
     }
 
     const rawText = result.text ?? "";
+    const finishReason = mapFinishReason(result.candidates?.[0]?.finishReason);
+    assertOutputNotTruncated(finishReason, this.id, settings.maxTokens);
     const output = request.outputFormat === "json" && request.structuredOutputSchema ? ((await parseStructuredOutput(rawText, request.structuredOutputSchema, this.id)) as Record<string, unknown>) : rawText;
     const usage = result.usageMetadata;
 
@@ -56,7 +58,7 @@ export class GeminiProvider implements AIProvider {
         tokensTotal: usage?.totalTokenCount ?? 0,
       },
       executionTimeMs: Date.now() - startedAt,
-      finishReason: mapFinishReason(result.candidates?.[0]?.finishReason),
+      finishReason,
       correlationId: request.correlationId,
     };
   }

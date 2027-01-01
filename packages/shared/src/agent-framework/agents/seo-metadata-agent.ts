@@ -129,5 +129,8 @@ export const SEO_METADATA_AGENT_V1: AgentDefinition<SeoMetadataAgentInput, SeoMe
   postProcessOutput,
   // FROZEN — FRD §21.1 "Queue job timeout — SEO/Internal Linking pass | 3 min".
   timeoutMs: 180_000,
-  executionPolicy: { maxAttempts: 3 },
+  // Audit remediation: an explicit output budget. Without one every agent
+  // fell back to the provider default (2048 tokens), which truncates
+  // long-form output mid-JSON.
+  executionPolicy: { maxAttempts: 3, generationDefaults: { maxTokens: 4096 } },
 };
