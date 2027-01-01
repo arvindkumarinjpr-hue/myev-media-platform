@@ -2,10 +2,12 @@ import { IsIn, IsObject, IsOptional, IsString, IsUUID, MaxLength, MinLength } fr
 import { SUPPORTED_CONTENT_TYPES } from "../content-permission.resolver";
 
 export class CreateContentItemDto {
-  // Rejecting SHORT/REEL/NEWSLETTER/SOCIAL_POST here, at the DTO layer,
-  // gives a clean 400 before authorization or body validation ever run —
-  // see ContentPermissionResolver's model comment for why only these 2
-  // are supported in Module 1E.
+  // Rejecting SHORT/REEL/NEWSLETTER here, at the DTO layer, gives a clean
+  // 400 before authorization or body validation ever run — see
+  // ContentPermissionResolver's model comment. SOCIAL_POST is a supported
+  // (listable) type, so it passes this check, but ContentItemsService
+  // .create() refuses it with 409 CONTENT_ITEM_TYPE_VIA_PIPELINE: social
+  // posts are created only by the Social Media pipeline.
   @IsIn(SUPPORTED_CONTENT_TYPES)
   contentType!: (typeof SUPPORTED_CONTENT_TYPES)[number];
 

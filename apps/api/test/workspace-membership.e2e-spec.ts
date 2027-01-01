@@ -122,6 +122,28 @@ describe("Workspace membership & invitations (e2e)", () => {
     expect(membership.status).toBe("ACTIVE"); // existing user joins ACTIVE directly, no pending step
   });
 
+  it("audit remediation: a logged-out session cannot accept an invitation, even though its access token has not expired", async () => {
+    const owner = await loginAsPlatformOwner(ctx);
+    const ws = await createWorkspaceAsOwner(ctx, owner.accessToken);
+    const invitee = await createActiveUserAndLogin(ctx, "revoked-session-invitee");
+
+    await request(ctx.app.getHttpServer())
+      .post(`/api/v1/workspaces/${ws.publicId}/invitations`)
+      .set("Authorization", `Bearer ${owner.accessToken}`)
+      .set("X-Workspace-Id", ws.publicId)
+      .send({ email: invitee.email, roleName: "Content Writer" })
+      .expect(201);
+    const inviteToken = extractToken((await getLatestEmailFor(invitee.email)).body);
+
+    // Log out: the JWT itself stays signature-valid and unexpired.
+    await request(ctx.app.getHttpServer()).post("/api/v1/auth/logout").set("Authorization", `Bearer ${invitee.accessToken}`).expect(200);
+
+    const revoked = await request(ctx.app.getHttpServer()).post(`/api/v1/invitations/${inviteToken}/accept`).set("Authorization", `Bearer ${invitee.accessToken}`);
+    expect(revoked.status).toBe(401);
+    expect(revoked.body.code).toBe("AUTH_TOKEN_INVALID");
+    expect(await ctx.prisma.workspaceMember.count({ where: { userId: invitee.userId } })).toBe(0);
+  });
+
   it("an expired invitation cannot be accepted", async () => {
     const owner = await loginAsPlatformOwner(ctx);
     const ws = await createWorkspaceAsOwner(ctx, owner.accessToken);
@@ -241,6 +263,48 @@ describe("Workspace membership & invitations (e2e)", () => {
     expect(reactivateRemoved.status).toBe(409);
     expect(reactivateRemoved.body.code).toBe("MEMBER_STATUS_NOT_CHANGEABLE");
     expect((await ctx.prisma.workspaceMember.findUniqueOrThrow({ where: { id: memberRow.id } })).status).toBe("REMOVED");
+  });
+
+  it("audit remediation: a PATCH whose status is rejected changes nothing — the role is not half-applied; a REMOVED member's role cannot be changed", async () => {
+    const owner = await loginAsPlatformOwner(ctx);
+    const ws = await createWorkspaceAsOwner(ctx, owner.accessToken);
+    const workspaceId = (await ctx.prisma.workspace.findFirstOrThrow({ where: { publicId: ws.publicId } })).id;
+    const writerRoleId = (await ctx.prisma.role.findUniqueOrThrow({ where: { name: "Content Writer" } })).id;
+    const patch = (memberPublicId: string, body: Record<string, unknown>) =>
+      request(ctx.app.getHttpServer())
+        .patch(`/api/v1/workspaces/${ws.publicId}/members/${memberPublicId}`)
+        .set("Authorization", `Bearer ${owner.accessToken}`)
+        .set("X-Workspace-Id", ws.publicId)
+        .send(body);
+
+    // PENDING_ACTIVATION: the status part is rejected, so the (valid) role must not be written either.
+    const pendingUser = await createActiveUserAndLogin(ctx, "atomic-pending");
+    const pending = await ctx.prisma.workspaceMember.create({ data: { workspaceId, userId: pendingUser.userId, roleId: writerRoleId, status: "PENDING_ACTIVATION" } });
+    const rejected = await patch(pending.publicId, { roleName: "SEO Specialist", status: "SUSPENDED" });
+    expect(rejected.status).toBe(409);
+    expect(rejected.body.code).toBe("MEMBER_STATUS_NOT_CHANGEABLE");
+    const pendingAfter = await ctx.prisma.workspaceMember.findUniqueOrThrow({ where: { id: pending.id } });
+    expect(pendingAfter.roleId).toBe(writerRoleId);
+    expect(pendingAfter.status).toBe("PENDING_ACTIVATION");
+    expect(await ctx.prisma.auditLog.count({ where: { workspaceId, entityId: pending.publicId, action: "WORKSPACE_MEMBER_ROLE_CHANGED" } })).toBe(0);
+
+    // REMOVED: a role-only PATCH is refused outright.
+    const removedUser = await createActiveUserAndLogin(ctx, "atomic-removed");
+    const removed = await ctx.prisma.workspaceMember.create({ data: { workspaceId, userId: removedUser.userId, roleId: writerRoleId, status: "REMOVED", joinedAt: new Date() } });
+    const roleOnRemoved = await patch(removed.publicId, { roleName: "SEO Specialist" });
+    expect(roleOnRemoved.status).toBe(409);
+    expect(roleOnRemoved.body.code).toBe("MEMBER_ROLE_NOT_CHANGEABLE");
+    expect((await ctx.prisma.workspaceMember.findUniqueOrThrow({ where: { id: removed.id } })).roleId).toBe(writerRoleId);
+
+    // ACTIVE: role and status still apply together, each with its own audit row.
+    const activeUser = await createActiveUserAndLogin(ctx, "atomic-active");
+    const active = await ctx.prisma.workspaceMember.create({ data: { workspaceId, userId: activeUser.userId, roleId: writerRoleId, status: "ACTIVE", joinedAt: new Date() } });
+    await patch(active.publicId, { roleName: "SEO Specialist", status: "SUSPENDED" }).expect(200);
+    const activeAfter = await ctx.prisma.workspaceMember.findUniqueOrThrow({ where: { id: active.id }, include: { role: true } });
+    expect(activeAfter.role.name).toBe("SEO Specialist");
+    expect(activeAfter.status).toBe("SUSPENDED");
+    const actions = (await ctx.prisma.auditLog.findMany({ where: { workspaceId, entityId: active.publicId }, select: { action: true } })).map((a) => a.action);
+    expect(actions).toEqual(expect.arrayContaining(["WORKSPACE_MEMBER_ROLE_CHANGED", "WORKSPACE_MEMBER_SUSPENDED"]));
   });
 
   it("audit remediation: re-activating a SUSPENDED member is audited as ACTIVATED, not SUSPENDED", async () => {

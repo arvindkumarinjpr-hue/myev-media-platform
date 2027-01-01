@@ -5,6 +5,7 @@ import Link from "next/link";
 import { videoApi } from "../../lib/api/video";
 import { ApiError, friendlyMessage } from "../../lib/errors";
 import { hasPermission } from "../../lib/permissions";
+import { useActionLock, type ActionControl } from "../../lib/useActionLock";
 import { useSession } from "../../contexts/session-context";
 import type { VideoPipeline, VideoScoreFeedback, VideoVoiceProfile } from "../../lib/types";
 import { Alert } from "../ui/Alert";
@@ -12,7 +13,8 @@ import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Card } from "../ui/Card";
 import { DescriptionList } from "../ui/DescriptionList";
-import { LoadingState } from "../ui/Feedback";
+import { ConnectionNotice } from "../ui/ConnectionNotice";
+import { ErrorBanner, LoadingState } from "../ui/Feedback";
 import { Input } from "../ui/Input";
 import { Meter } from "../ui/Meter";
 import { Stepper } from "../ui/Stepper";
@@ -55,27 +57,38 @@ interface Caps {
 
 export function VideoPipelineDetail({ workspaceId, itemId }: { workspaceId: string; itemId: string }) {
   const { permissions } = useSession();
-  const { pipeline, error, applyResult } = useVideoPipeline(workspaceId, itemId);
+  const { pipeline, error, retrying, refetch, applyResult } = useVideoPipeline(workspaceId, itemId);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  // One action at a time: a second click — on any button — is refused
+  // while one is in flight, and every other button is disabled meanwhile.
+  const { runExclusive, control } = useActionLock();
 
   const run = useCallback(
     async (key: string, runner: () => Promise<VideoPipeline>) => {
-      setBusyAction(key);
-      setActionError(null);
-      try {
-        applyResult(await runner());
-      } catch (err) {
-        setActionError(err instanceof ApiError ? err.message : friendlyMessage(err));
-      } finally {
-        setBusyAction(null);
-      }
+      await runExclusive(key, async () => {
+        setActionError(null);
+        try {
+          applyResult(await runner());
+        } catch (err) {
+          setActionError(err instanceof ApiError ? err.message : friendlyMessage(err));
+        }
+      });
     },
-    [applyResult],
+    [applyResult, runExclusive],
   );
 
-  if (error && !pipeline) return <Alert tone="danger">{error}</Alert>;
-  if (!pipeline) return <LoadingState label="Loading video pipeline…" />;
+  if (!pipeline) {
+    // Nothing to show yet. A failure that will not fix itself (not found,
+    // no permission) is reported with a way to try again; a connection
+    // problem keeps loading and says so.
+    if (error && !retrying) return <ErrorBanner message={error} onRetry={refetch} />;
+    return (
+      <>
+        <LoadingState label="Loading video pipeline…" />
+        {retrying && <ConnectionNotice hasData={false} />}
+      </>
+    );
+  }
 
   const p = pipeline;
   const caps: Caps = {
@@ -89,7 +102,7 @@ export function VideoPipelineDetail({ workspaceId, itemId }: { workspaceId: stri
   };
   const mutable = p.contentItem.status === "IN_PROGRESS" || p.contentItem.status === "DRAFT";
   const gates = gateStates(p);
-  const busy = (k: string) => busyAction === k;
+  const busy = control;
   const ctx: PanelCtx = { workspaceId, itemId, p, caps, run, busy, mutable };
 
   return (
@@ -117,10 +130,14 @@ export function VideoPipelineDetail({ workspaceId, itemId }: { workspaceId: stri
         <Stepper steps={VIDEO_GATES.map((g) => ({ id: g.id, label: g.label }))} current={currentGateIndex(p)} />
       </Card>
 
-      {error && (
-        <Alert tone="warning" role="status">
-          {error} — showing the last loaded state.
-        </Alert>
+      {retrying ? (
+        <ConnectionNotice hasData />
+      ) : (
+        error && (
+          <Alert tone="warning" role="status">
+            {error} — showing the last loaded state.
+          </Alert>
+        )
       )}
       {actionError && (
         <Alert tone="danger" role="alert">
@@ -154,7 +171,8 @@ interface PanelCtx {
   p: VideoPipeline;
   caps: Caps;
   run: (key: string, runner: () => Promise<VideoPipeline>) => Promise<void>;
-  busy: (k: string) => boolean;
+  /** Button state for an action: a spinner on the one running, disabled on every other while it runs. */
+  busy: (k: string, alsoDisabled?: boolean) => ActionControl;
   mutable: boolean;
 }
 
@@ -216,12 +234,12 @@ function BriefPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: PanelC
         caps.edit && mutable ? (
           <>
             {(s.status === "PENDING" || s.status === "FAILED") && (
-              <Button size="sm" loading={busy("brief.gen")} onClick={() => run("brief.gen", () => videoApi.generateBrief(workspaceId, itemId))}>
+              <Button size="sm" {...busy("brief.gen")} onClick={() => run("brief.gen", () => videoApi.generateBrief(workspaceId, itemId))}>
                 {s.status === "FAILED" ? "Regenerate brief" : "Generate brief"}
               </Button>
             )}
             {(s.status === "READY" || s.status === "APPROVED") && (
-              <Button size="sm" variant="secondary" loading={busy("brief.regen")} onClick={() => run("brief.regen", () => videoApi.generateBrief(workspaceId, itemId))}>
+              <Button size="sm" variant="secondary" {...busy("brief.regen")} onClick={() => run("brief.regen", () => videoApi.generateBrief(workspaceId, itemId))}>
                 Regenerate
               </Button>
             )}
@@ -266,17 +284,17 @@ function ScriptPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: Panel
         caps.edit && mutable ? (
           <>
             {prereqMet && (s.status === "PENDING" || s.status === "FAILED") && (
-              <Button size="sm" loading={busy("script.gen")} onClick={() => run("script.gen", () => videoApi.generateScript(workspaceId, itemId))}>
+              <Button size="sm" {...busy("script.gen")} onClick={() => run("script.gen", () => videoApi.generateScript(workspaceId, itemId))}>
                 {s.status === "FAILED" ? "Regenerate script" : "Generate script"}
               </Button>
             )}
             {(s.status === "READY" || s.status === "APPROVED") && (
-              <Button size="sm" variant="secondary" loading={busy("script.regen")} onClick={() => run("script.regen", () => videoApi.generateScript(workspaceId, itemId))}>
+              <Button size="sm" variant="secondary" {...busy("script.regen")} onClick={() => run("script.regen", () => videoApi.generateScript(workspaceId, itemId))}>
                 Regenerate
               </Button>
             )}
             {s.status === "READY" && !s.scriptApproved && (
-              <Button size="sm" loading={busy("script.approve")} onClick={() => run("script.approve", () => videoApi.approveScript(workspaceId, itemId))}>
+              <Button size="sm" {...busy("script.approve")} onClick={() => run("script.approve", () => videoApi.approveScript(workspaceId, itemId))}>
                 Approve script (Gate #1)
               </Button>
             )}
@@ -324,7 +342,7 @@ function ScenePlanPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: Pa
           <Button
             size="sm"
             variant={s.status === "READY" ? "secondary" : "primary"}
-            loading={busy("scene.gen")}
+            {...busy("scene.gen")}
             onClick={() => run("scene.gen", () => videoApi.generateScenePlan(workspaceId, itemId))}
           >
             {s.status === "READY" ? "Regenerate scene plan" : s.status === "FAILED" ? "Regenerate scene plan" : "Generate scene plan"}
@@ -403,7 +421,7 @@ function AssetsPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: Panel
                   <Button
                     size="sm"
                     variant={sc.mediaAssetPublicId ? "secondary" : "primary"}
-                    loading={busy(`asset.gen.${sc.sceneId}`)}
+                    {...busy(`asset.gen.${sc.sceneId}`)}
                     onClick={() => run(`asset.gen.${sc.sceneId}`, () => videoApi.generateSceneImage(workspaceId, itemId, sc.sceneId))}
                   >
                     {sc.mediaAssetPublicId ? "Regenerate image" : "Generate image"}
@@ -423,8 +441,7 @@ function AssetsPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: Panel
                   />
                   <Button
                     size="sm"
-                    disabled={!assetId.trim()}
-                    loading={busy(`asset.attach.${sc.sceneId}`)}
+                    {...busy(`asset.attach.${sc.sceneId}`, !assetId.trim())}
                     onClick={() =>
                       run(`asset.attach.${sc.sceneId}`, async () => {
                         const next = await videoApi.attachSceneAsset(workspaceId, itemId, sc.sceneId, assetId.trim());
@@ -484,8 +501,7 @@ function VoicePanel({ workspaceId, itemId, p, caps, run, busy, mutable }: PanelC
           <Button
             size="sm"
             variant={s.status === "READY" ? "secondary" : "primary"}
-            disabled={!selected}
-            loading={busy("voice.gen")}
+            {...busy("voice.gen", !selected)}
             onClick={() => run("voice.gen", () => videoApi.generateVoice(workspaceId, itemId, selected))}
           >
             {s.status === "READY" ? "Regenerate voice" : s.status === "RUNNING" ? "Regenerate voice" : "Generate voice"}
@@ -543,7 +559,7 @@ function SubtitlesPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: Pa
           <Button
             size="sm"
             variant={s.status === "READY" ? "secondary" : "primary"}
-            loading={busy("subs.gen")}
+            {...busy("subs.gen")}
             onClick={() => run("subs.gen", () => videoApi.generateSubtitles(workspaceId, itemId))}
           >
             {s.status === "READY" ? "Rebuild subtitles" : "Generate subtitles"}
@@ -582,7 +598,7 @@ function ThumbnailPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: Pa
             <Button
               size="sm"
               variant={list.length ? "secondary" : "primary"}
-              loading={busy("tc.gen")}
+              {...busy("tc.gen")}
               onClick={() => run("tc.gen", () => videoApi.generateThumbnailConcepts(workspaceId, itemId))}
             >
               {list.length ? "Regenerate concepts" : "Generate concepts"}
@@ -590,7 +606,7 @@ function ThumbnailPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: Pa
             {img.selectedConceptIndex !== null && (
               <Button
                 size="sm"
-                loading={busy("ti.gen")}
+                {...busy("ti.gen")}
                 onClick={() => run("ti.gen", () => videoApi.generateThumbnailImage(workspaceId, itemId))}
               >
                 {img.status === "READY" ? "Regenerate image" : "Generate image"}
@@ -619,7 +635,7 @@ function ThumbnailPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: Pa
               <span className={styles.conceptField}>{c.composition}</span>
               <span className={styles.conceptField}>{c.ctrHypothesis}</span>
               {caps.edit && mutable && img.selectedConceptIndex !== i && (
-                <Button size="sm" variant="ghost" loading={busy(`tc.sel.${i}`)} onClick={() => run(`tc.sel.${i}`, () => videoApi.selectThumbnailConcept(workspaceId, itemId, i))}>
+                <Button size="sm" variant="ghost" {...busy(`tc.sel.${i}`)} onClick={() => run(`tc.sel.${i}`, () => videoApi.selectThumbnailConcept(workspaceId, itemId, i))}>
                   Select this concept
                 </Button>
               )}
@@ -648,7 +664,7 @@ function SeoPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: PanelCtx
           <Button
             size="sm"
             variant={s.status === "READY" ? "secondary" : "primary"}
-            loading={busy("seo.gen")}
+            {...busy("seo.gen")}
             onClick={() => run("seo.gen", () => videoApi.generateSeo(workspaceId, itemId))}
           >
             {s.status === "READY" ? "Regenerate SEO" : s.status === "FAILED" ? "Regenerate SEO" : "Generate SEO"}
@@ -717,7 +733,7 @@ function RecommendationsPanel({ workspaceId, itemId, p, caps, run, busy, mutable
           <Button
             size="sm"
             variant={list.length ? "secondary" : "primary"}
-            loading={busy("rec.gen")}
+            {...busy("rec.gen")}
             onClick={() => run("rec.gen", () => videoApi.generateRecommendations(workspaceId, itemId))}
           >
             {list.length ? "Regenerate" : "Generate recommendations"}
@@ -758,8 +774,7 @@ function RenderPanel({ workspaceId, itemId, p, caps, run, busy }: PanelCtx) {
           <Button
             size="sm"
             variant={s.status === "READY" ? "secondary" : "primary"}
-            disabled={!prereqMet || running}
-            loading={busy("render.submit")}
+            {...busy("render.submit", !prereqMet || running)}
             onClick={() => run("render.submit", () => videoApi.submitRender(workspaceId, itemId))}
           >
             {s.status === "READY" ? "Re-render" : running ? "Rendering…" : s.status === "FAILED" ? "Retry render" : "Submit render"}
@@ -812,7 +827,7 @@ function QaPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: PanelCtx)
           <Button
             size="sm"
             variant={s.status === "COMPLETED" ? "secondary" : "primary"}
-            loading={busy("qa.run")}
+            {...busy("qa.run")}
             onClick={() => run("qa.run", () => videoApi.runQa(workspaceId, itemId))}
           >
             {s.status === "COMPLETED" ? "Re-run QA" : "Run QA"}
@@ -895,7 +910,7 @@ function ScorePanel({ workspaceId, itemId, p, caps, run, busy, mutable }: PanelC
           <Button
             size="sm"
             variant={s.status === "COMPLETED" ? "secondary" : "primary"}
-            loading={busy("score.run")}
+            {...busy("score.run")}
             onClick={() => run("score.run", () => videoApi.runScore(workspaceId, itemId))}
           >
             {s.status === "COMPLETED" ? "Re-score" : "Run content score"}
@@ -991,14 +1006,13 @@ function ReviewPanel({ workspaceId, itemId, p, caps, run, busy }: PanelCtx) {
             </label>
             <Textarea id="review-comment" rows={2} value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Optional for approve, required for reject" />
             <div className={styles.panelActions}>
-              <Button size="sm" loading={busy("approve")} onClick={() => run("approve", () => videoApi.approve(workspaceId, itemId, comment.trim() || undefined))}>
+              <Button size="sm" {...busy("approve")} onClick={() => run("approve", () => videoApi.approve(workspaceId, itemId, comment.trim() || undefined))}>
                 Approve
               </Button>
               <Button
                 size="sm"
                 variant="danger"
-                disabled={!comment.trim()}
-                loading={busy("reject")}
+                {...busy("reject", !comment.trim())}
                 onClick={() => run("reject", () => videoApi.reject(workspaceId, itemId, comment.trim()))}
               >
                 Reject
@@ -1020,7 +1034,7 @@ function ReviewPanel({ workspaceId, itemId, p, caps, run, busy }: PanelCtx) {
       description="Once every quality gate passes, submit the video to a human reviewer. It goes through the Video pipeline — the generic content route can't skip these gates."
       actions={
         caps.edit ? (
-          <Button size="sm" disabled={!p.canSubmitForReview} loading={busy("submit")} onClick={() => run("submit", () => videoApi.submitForReview(workspaceId, itemId))}>
+          <Button size="sm" {...busy("submit", !p.canSubmitForReview)} onClick={() => run("submit", () => videoApi.submitForReview(workspaceId, itemId))}>
             Submit for review
           </Button>
         ) : undefined

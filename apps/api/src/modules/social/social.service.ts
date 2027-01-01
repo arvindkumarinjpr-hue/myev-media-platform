@@ -12,6 +12,18 @@ interface RequestContext {
   correlationId: string;
 }
 
+/** Ids per `IN (...)` list — far below Postgres' 65,535 bind-parameter ceiling. */
+const ID_CHUNK_SIZE = 5000;
+
+/** Runs `query` over `ids` in ID_CHUNK_SIZE slices, sequentially, and concatenates the rows. An empty id list runs no query. */
+export async function inChunks<T>(ids: readonly string[], query: (chunk: string[]) => Promise<T[]>, chunkSize = ID_CHUNK_SIZE): Promise<T[]> {
+  const rows: T[] = [];
+  for (let offset = 0; offset < ids.length; offset += chunkSize) {
+    rows.push(...(await query(ids.slice(offset, offset + chunkSize))));
+  }
+  return rows;
+}
+
 /**
  * Module 10 Phase 10.3 — the Social read model + human-edit + review-
  * lifecycle facade. Mirrors BlogService's own established shape exactly:
@@ -57,17 +69,26 @@ export class SocialService {
       sourceInternalId = source.id;
     }
 
-    const socialPosts = await this.prisma.socialPost.findMany({
-      where: {
-        contentItemId: { in: items.map((i) => i.id) },
-        ...(filters.platform ? { platform: filters.platform as never } : {}),
-        ...(sourceInternalId ? { sourceContentItemId: sourceInternalId } : {}),
-      },
-    });
+    // Audit remediation (re-audit): every id list below used to go into a
+    // single `IN (...)`. Postgres caps a statement at 65,535 bind
+    // parameters (and Prisma's own ceiling is ~32k), so a workspace with
+    // enough social posts turned this list into a 500. The follow-up
+    // lookups are chunked; the response is unchanged.
+    const socialPosts = await inChunks(
+      items.map((i) => i.id),
+      (ids) =>
+        this.prisma.socialPost.findMany({
+          where: {
+            contentItemId: { in: ids },
+            ...(filters.platform ? { platform: filters.platform as never } : {}),
+            ...(sourceInternalId ? { sourceContentItemId: sourceInternalId } : {}),
+          },
+        }),
+    );
     const socialByItemId = new Map(socialPosts.map((s) => [s.contentItemId, s]));
 
     const sourceIds = [...new Set(socialPosts.map((s) => s.sourceContentItemId))];
-    const sources = await this.prisma.contentItem.findMany({ where: { id: { in: sourceIds } }, select: { id: true, publicId: true, contentType: true } });
+    const sources = await inChunks(sourceIds, (ids) => this.prisma.contentItem.findMany({ where: { id: { in: ids } }, select: { id: true, publicId: true, contentType: true } }));
     const sourceById = new Map(sources.map((s) => [s.id, s]));
 
     // Module 10 Phase 10.6 — the list view needs a caption preview + media
@@ -78,8 +99,8 @@ export class SocialService {
     // own publicId/status/type).
     const currentVersionIds = items.map((i) => i.currentVersionId).filter((id): id is string => id !== null);
     const [versions, versionMedia] = await Promise.all([
-      this.prisma.contentVersion.findMany({ where: { id: { in: currentVersionIds } }, select: { id: true, body: true } }),
-      this.prisma.socialVersionMedia.findMany({ where: { contentVersionId: { in: currentVersionIds } }, select: { contentVersionId: true } }),
+      inChunks(currentVersionIds, (ids) => this.prisma.contentVersion.findMany({ where: { id: { in: ids } }, select: { id: true, body: true } })),
+      inChunks(currentVersionIds, (ids) => this.prisma.socialVersionMedia.findMany({ where: { contentVersionId: { in: ids } }, select: { contentVersionId: true } })),
     ]);
     const bodyByVersionId = new Map(versions.map((v) => [v.id, v.body as Record<string, unknown>]));
     const hasMediaByVersionId = new Set(versionMedia.map((m) => m.contentVersionId));
@@ -108,7 +129,11 @@ export class SocialService {
     const item = await this.contentItems.findOne(workspace, actor, itemPublicId);
     if (item.contentType !== "SOCIAL_POST") throw new NotFoundException({ code: "CONTENT_ITEM_NOT_FOUND", message: "Content item not found." });
 
-    const socialPost = await this.prisma.socialPost.findFirstOrThrow({ where: { contentItemId: item.id, workspaceId: workspace.id } });
+    // A SOCIAL_POST item with no SocialPost row (one created through the
+    // generic content-items route before that route refused the type) is
+    // not a social post: a clean 404, not findFirstOrThrow's 500.
+    const socialPost = await this.prisma.socialPost.findFirst({ where: { contentItemId: item.id, workspaceId: workspace.id } });
+    if (!socialPost) throw new NotFoundException({ code: "CONTENT_ITEM_NOT_FOUND", message: "Content item not found." });
     const source = await this.prisma.contentItem.findFirstOrThrow({ where: { id: socialPost.sourceContentItemId }, select: { publicId: true, contentType: true, title: true } });
     const currentVersion = item.currentVersionId ? await this.prisma.contentVersion.findFirst({ where: { id: item.currentVersionId } }) : null;
     const versionCount = await this.prisma.contentVersion.count({ where: { contentItemId: item.id } });

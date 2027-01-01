@@ -140,11 +140,12 @@ export class VideoRenderService {
       }
 
       // Claim the stage (attempt++ per FR-VID-007 resume-not-restart budget).
+      const claimMarker = newPendingMarker();
       state.render = {
         ...state.render,
         status: "RUNNING",
         attempt: state.render.attempt + 1,
-        renderJobPublicId: newPendingMarker(),
+        renderJobPublicId: claimMarker,
         renderedVideoPublicId: null,
         renderedVideoAssetGroupId: null,
         exportProfileId: result.exportProfileId,
@@ -171,7 +172,7 @@ export class VideoRenderService {
       // A new render invalidates any prior QA (checkpoint §23).
       state.qa = { status: "PENDING", checks: [], passed: null, renderJobPublicId: null, renderedVideoPublicId: null, completedAt: null };
       await this.persist(tx, item, state, actor, ctx, { "videoPipeline.render.status": "RUNNING", "videoPipeline.render.attempt": state.render.attempt });
-      return { input: result.input, fences: result.fences, targetPlatform, exportProfileId: result.exportProfileId!, contentItemId: item.id };
+      return { input: result.input, fences: result.fences, targetPlatform, exportProfileId: result.exportProfileId!, contentItemId: item.id, claimMarker };
     });
 
     let renderJob: VideoRenderJob | null = null;
@@ -194,8 +195,16 @@ export class VideoRenderService {
       submitError = err instanceof Error ? err.message : "render job submission failed";
     }
 
-    await this.prisma.$transaction(async (tx) => {
+    const stillOwned = await this.prisma.$transaction(async (tx) => {
       const { item, state } = await this.lock(tx, workspaceId, itemPublicId);
+      // Audit remediation: link only if the stage still carries THIS
+      // request's own claim marker. A submit that takes longer than
+      // PENDING_MARKER_STALE_AFTER_MS has its claim released by the
+      // reconcile step, and another request may have claimed (and linked)
+      // the stage since. Writing this request's job over that unverified
+      // replaced the newer render's link, and left two renders running
+      // for one video with the pipeline pointing at the wrong one.
+      if (state.render.renderJobPublicId !== built.claimMarker) return false;
       if (renderJob) {
         state.render = { ...state.render, renderJobPublicId: renderJob.publicId, status: "RUNNING", failureReason: null };
         await tx.videoScript.updateMany({ where: { workspaceId, contentItemId: item.id }, data: { renderJobId: renderJob.id } });
@@ -203,7 +212,26 @@ export class VideoRenderService {
         state.render = { ...state.render, renderJobPublicId: null, status: "FAILED", failureReason: submitError ?? "render job submission failed" };
       }
       await this.persist(tx, item, state, actor, ctx, { "videoPipeline.render.renderJobPublicId": renderJob?.publicId ?? null });
+      return true;
     });
+
+    if (!stillOwned) {
+      // This request's claim was released while its submit was in flight.
+      // Whatever it submitted is now an unreferenced render: stop it if
+      // it has not started (a worker no-ops on a terminal row), and tell
+      // the caller the truth rather than reporting a render they cannot
+      // see. Guarded on QUEUED, so a render a worker already runs is left
+      // to finish on its own.
+      if (renderJob) {
+        await this.prisma.videoRenderJob
+          .updateMany({
+            where: { id: renderJob.id, status: "QUEUED" },
+            data: { status: "FAILED", errorCode: "VIDEO_RENDER_SUPERSEDED", errorMessageSafe: "This render request was superseded before it started.", completedAt: new Date() },
+          })
+          .catch(() => undefined);
+      }
+      throw new ConflictException({ code: VIDEO_ERRORS.VIDEO_RENDER_ALREADY_RUNNING, message: "This render request took too long to start and was superseded. Check the current render status and try again if needed." });
+    }
 
     if (submitError) {
       throw new UnprocessableEntityException({ code: VIDEO_ERRORS.VIDEO_RENDER_PREREQUISITES_UNMET, message: `Could not start render: ${submitError}` });

@@ -267,6 +267,20 @@ describe("Publishing publications + reconciliation (e2e)", () => {
     expect(await ctx.prisma.publication.count({ where: { workspaceId: ws.id } })).toBe(before);
   });
 
+  it("audit remediation: rejects a scheduledFor with no explicit UTC offset (400), creating nothing — a bare local time or date is ambiguous", async () => {
+    const item = await createApprovedBlog("Ambiguous schedule fixture");
+    const before = await ctx.prisma.publication.count({ where: { workspaceId: ws.id } });
+    const inAnHour = new Date(Date.now() + 3_600_000).toISOString();
+    for (const scheduledFor of [inAnHour.replace(/Z$/, ""), inAnHour.slice(0, 10)]) {
+      await request(ctx.app.getHttpServer())
+        .post(`/api/v1/workspaces/${ws.publicId}/publishing/publications`)
+        .set(auth())
+        .send({ contentItemPublicId: item.publicId, channelAccountPublicIds: [channelAccountId], scheduledFor })
+        .expect(400);
+    }
+    expect(await ctx.prisma.publication.count({ where: { workspaceId: ws.id } })).toBe(before);
+  });
+
   it("lists publications for this workspace, including the ones just created", async () => {
     const res = await request(ctx.app.getHttpServer()).get(`/api/v1/workspaces/${ws.publicId}/publishing/publications`).set(auth()).expect(200);
     expect(res.body.data.length).toBeGreaterThanOrEqual(2);
@@ -389,6 +403,13 @@ describe("Publishing publications + reconciliation (e2e)", () => {
         .send({ note: "Verified directly — this was never actually published on Facebook." })
         .expect(201);
       expect(confirmRes.body.data.status).toBe("FAILED"); // still FAILED — confirm-not-published never auto-retries
+
+      // Audit remediation: the provider's attempt checkpoint is superseded
+      // too, so the retry below starts fresh instead of hitting the same
+      // reconciliation-required error again.
+      const ambiguousTarget = await ctx.prisma.publicationTarget.findFirstOrThrow({ where: { workspaceId: ws.id, publicId: ambiguousTargetId }, select: { id: true } });
+      const checkpointRows = await ctx.prisma.publishAttempt.findMany({ where: { publicationTargetId: ambiguousTarget.id, fromStatus: "PUBLISHING", toStatus: "PUBLISHING" } });
+      expect(checkpointRows.map((row) => (row.detail as { checkpointType?: string } | null)?.checkpointType)).toContain("CHECKPOINT_CLEARED");
 
       const retryRes = await request(ctx.app.getHttpServer()).post(`/api/v1/workspaces/${ws.publicId}/publishing/publications/targets/${ambiguousTargetId}/retry`).set(auth()).expect(201);
       expect(retryRes.body.data.status).toBe("QUEUED");

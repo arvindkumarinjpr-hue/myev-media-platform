@@ -1,7 +1,9 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { ResearchDetail } from "./ResearchDetail";
 import { SessionProvider } from "../../contexts/session-context";
 import { mockResponse } from "../../lib/test-mock-response";
+import { withQueryClient } from "../../lib/test-query";
 import type { Research, WorkspaceDetail } from "../../lib/types";
 
 jest.mock("next/navigation", () => ({ useRouter: () => ({ push: jest.fn() }) }));
@@ -39,10 +41,13 @@ function research(overrides: Partial<Research> = {}): Research {
 }
 
 function renderDetail(permissions: string[] = ["RESEARCH_VIEW", "TOPIC_CLUSTER_MANAGE"]) {
+  // The screen polls through TanStack Query, so it needs a client — a fresh one per render.
   return render(
-    <SessionProvider value={{ workspace, permissions }}>
-      <ResearchDetail workspaceId="ws-1" researchId="res-1" />
-    </SessionProvider>,
+    withQueryClient(
+      <SessionProvider value={{ workspace, permissions }}>
+        <ResearchDetail workspaceId="ws-1" researchId="res-1" />
+      </SessionProvider>,
+    ),
   );
 }
 
@@ -292,5 +297,66 @@ describe("ResearchDetail", () => {
     // hostname — never rendering the raw multi-segment URL as link text.
     expect(screen.queryByText(longUrl)).not.toBeInTheDocument();
     expect(screen.getAllByRole("link", { name: /example\.gov/ }).length).toBeGreaterThan(0);
+  });
+
+
+  describe("audit remediation — polling", () => {
+    it("REGRESSION: a failed poll keeps the page and keeps polling until the run completes", async () => {
+      jest.useFakeTimers();
+      try {
+        let gets = 0;
+        const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+          if (!input.toString().includes("/research/res-1")) return mockResponse({ data: [] });
+          gets += 1;
+          if (gets === 1) return mockResponse({ data: research({ status: "RUNNING", completedAt: null }) });
+          if (gets === 2) throw new TypeError("Failed to fetch");
+          return mockResponse({ data: research({ status: "COMPLETED" }) });
+        });
+        jest.spyOn(global, "fetch").mockImplementation(fetchMock as unknown as typeof fetch);
+
+        renderDetail();
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(0);
+        });
+        expect(screen.getByRole("heading", { name: "EV battery swap stations" })).toBeInTheDocument();
+
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(1_600);
+        });
+        expect(gets).toBe(2);
+        // Not replaced by a full-page error: the run is still on screen, with a notice.
+        expect(screen.getByRole("heading", { name: "EV battery swap stations" })).toBeInTheDocument();
+        expect(screen.getByText(/Connection problem — retrying automatically/)).toBeInTheDocument();
+
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(3_100);
+        });
+        expect(gets).toBe(3);
+        expect(screen.queryByText(/Connection problem/)).not.toBeInTheDocument();
+
+        // Completed: polling has stopped.
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(60_000);
+        });
+        expect(gets).toBe(3);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("a run that cannot be loaded (404) shows the error with a working Retry", async () => {
+      let fail = true;
+      const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+        if (!input.toString().includes("/research/res-1")) return mockResponse({ data: [] });
+        return fail ? mockResponse({ code: "RESEARCH_NOT_FOUND", message: "Research not found." }, 404) : mockResponse({ data: research() });
+      });
+      jest.spyOn(global, "fetch").mockImplementation(fetchMock as unknown as typeof fetch);
+      renderDetail();
+
+      expect(await screen.findByText("Research not found.")).toBeInTheDocument();
+      fail = false;
+      await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(await screen.findByRole("heading", { name: "EV battery swap stations" })).toBeInTheDocument();
+    });
   });
 });

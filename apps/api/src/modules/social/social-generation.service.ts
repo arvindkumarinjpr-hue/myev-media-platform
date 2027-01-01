@@ -6,7 +6,7 @@ import { PrismaService } from "../../prisma/prisma.service";
 import { AuditService } from "../audit/audit.service";
 import { AgentExecutorService } from "../ai-agents/agent-executor.service";
 import { ContentBodyValidator } from "../content/content-body-validator";
-import { ContentPermissionResolver } from "../content/content-permission.resolver";
+import { ContentPermissionResolver, isSupportedContentType } from "../content/content-permission.resolver";
 import { ContentItemsService, EDITABLE_STATUSES, type ContentActor } from "../content/content-items.service";
 import { assertSocialSourceEligible, SocialDomainError, SOCIAL_DOMAIN_ERRORS } from "./social-domain";
 import type { CreateSocialPostDto } from "./dto/create-social-post.dto";
@@ -72,6 +72,17 @@ export class SocialGenerationService {
       select: { id: true, publicId: true, workspaceId: true, contentType: true, status: true, deletedAt: true, title: true, currentVersionId: true },
     });
     if (!source) {
+      throw new NotFoundException({ code: "SOCIAL_SOURCE_NOT_FOUND", message: "Source content item not found." });
+    }
+    // Audit remediation (re-audit): SOCIAL_CREATE alone used to be enough
+    // to feed ANY item's body into the caption prompt, so a role with no
+    // VIDEO_VIEW (e.g. Content Writer) could read a video script back out
+    // through the generated caption. The caller must be able to view the
+    // source's own content type; a source they cannot view is reported
+    // exactly like one that does not exist. (An unsupported source type
+    // has no view permission at all and falls through to assertEligible's
+    // own SOCIAL_SOURCE_TYPE error, unchanged.)
+    if (isSupportedContentType(source.contentType) && !(await this.permissions.can(actor.publicId, workspace.id, "view", source.contentType))) {
       throw new NotFoundException({ code: "SOCIAL_SOURCE_NOT_FOUND", message: "Source content item not found." });
     }
     this.assertEligible(source, workspace.id);

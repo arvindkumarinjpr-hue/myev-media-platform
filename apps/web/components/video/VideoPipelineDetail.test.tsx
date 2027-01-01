@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { VideoPipelineDetail } from "./VideoPipelineDetail";
 import { SessionProvider } from "../../contexts/session-context";
 import { mockResponse } from "../../lib/test-mock-response";
+import { withQueryClient } from "../../lib/test-query";
 import {
   briefArtifact,
   pipeline,
@@ -21,10 +22,13 @@ jest.mock("next/navigation", () => ({ useRouter: () => ({ push: jest.fn() }) }))
 const ALL = ["VIDEO_VIEW", "VIDEO_EDIT", "VIDEO_RENDER", "VIDEO_APPROVE", "SEO_EDIT", "SEO_SCORE", "MEDIA_VIEW"];
 
 function renderDetail(permissions: string[]) {
+  // The screen polls through TanStack Query, so it needs a client — a fresh one per render.
   return render(
-    <SessionProvider value={{ workspace: testWorkspace, permissions }}>
-      <VideoPipelineDetail workspaceId="ws-1" itemId="video-1" />
-    </SessionProvider>,
+    withQueryClient(
+      <SessionProvider value={{ workspace: testWorkspace, permissions }}>
+        <VideoPipelineDetail workspaceId="ws-1" itemId="video-1" />
+      </SessionProvider>,
+    ),
   );
 }
 
@@ -252,5 +256,95 @@ describe("VideoPipelineDetail", () => {
     await waitFor(() => expect(screen.getByRole("heading", { name: "Subtitles", level: 2 })).toBeInTheDocument());
     expect(screen.getAllByText("Stale").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/Rebuild the subtitles so their timing matches the new audio/)).toBeInTheDocument();
+  });
+
+
+  describe("audit remediation", () => {
+    it("REGRESSION: a failed poll does not end polling — the page keeps its state, says so, and recovers", async () => {
+      jest.useFakeTimers();
+      try {
+        const busy = pipeline({ brief: { status: "GENERATING", aiJobPublicId: "j", artifact: null, failureReason: null } });
+        const done = pipeline({ brief: { status: "READY", aiJobPublicId: "j", artifact: briefArtifact, failureReason: null } });
+        let gets = 0;
+        const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+          const url = input.toString();
+          if (url.includes("/voice")) return mockResponse({ data: { voice: busy.voice, voiceCatalog } });
+          if (url.includes("/score")) return mockResponse({ data: null });
+          gets += 1;
+          if (gets === 1) return mockResponse({ data: busy });
+          if (gets === 2) return mockResponse({ code: "BACKEND_UNAVAILABLE", message: "The service is unavailable." }, 502);
+          return mockResponse({ data: done });
+        });
+        jest.spyOn(global, "fetch").mockImplementation(fetchMock as unknown as typeof fetch);
+
+        renderDetail(ALL);
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(0);
+        });
+        expect(screen.getByRole("heading", { name: "Home EV charging", level: 1 })).toBeInTheDocument();
+
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(2_600);
+        });
+        expect(gets).toBe(2);
+        expect(screen.getByText(/Connection problem — retrying automatically/)).toBeInTheDocument();
+        expect(screen.getByRole("heading", { name: "Home EV charging", level: 1 })).toBeInTheDocument();
+
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(5_100);
+        });
+        expect(gets).toBe(3);
+        expect(screen.queryByText(/Connection problem/)).not.toBeInTheDocument();
+
+        // Terminal now: no further polls.
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(60_000);
+        });
+        expect(gets).toBe(3);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("REGRESSION: while one action is in flight every other action button is disabled and cannot be sent", async () => {
+      const inReview = pipeline({ contentItem: { publicId: "video-1", title: "Home EV charging", contentType: "VIDEO", status: "REVIEW" } });
+      const approved = pipeline({ contentItem: { publicId: "video-1", title: "Home EV charging", contentType: "VIDEO", status: "APPROVED" }, publishReady: true });
+      let release!: (response: Response) => void;
+      const approveCall = new Promise<Response>((resolve) => (release = resolve));
+      const posts: string[] = [];
+      const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input.toString();
+        if (init?.method === "POST") {
+          posts.push(url);
+          if (url.endsWith("/approve")) return approveCall;
+          return mockResponse({ data: inReview });
+        }
+        if (url.includes("/voice")) return mockResponse({ data: { voice: inReview.voice, voiceCatalog } });
+        if (url.includes("/score")) return mockResponse({ data: null });
+        return mockResponse({ data: inReview });
+      });
+      jest.spyOn(global, "fetch").mockImplementation(fetchMock as unknown as typeof fetch);
+
+      renderDetail(ALL);
+      await userEvent.type(await screen.findByLabelText(/Comment/), "Not yet");
+      const approve = screen.getByRole("button", { name: "Approve" });
+      const reject = screen.getByRole("button", { name: "Reject" });
+      expect(reject).toBeEnabled();
+
+      await userEvent.click(approve);
+      expect(approve).toHaveAttribute("aria-busy", "true");
+      expect(reject).toBeDisabled();
+
+      await userEvent.click(reject);
+      await userEvent.click(approve);
+      expect(posts).toHaveLength(1);
+      expect(posts[0]).toMatch(/\/approve$/);
+
+      await act(async () => {
+        release(mockResponse({ data: approved }));
+        await approveCall;
+      });
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument());
+    });
   });
 });

@@ -17,7 +17,7 @@
  * minutes despite a perfectly valid, unexpired refresh_token.
  */
 import { NextRequest } from "next/server";
-import { GET, PUT } from "./route";
+import { DELETE, GET, POST, PUT } from "./route";
 import { resetSessionRefreshCacheForTests } from "../../../../lib/session-refresh";
 import { ACCESS_TOKEN_COOKIE, REFRESH_TOKEN_COOKIE } from "../../../../lib/auth-cookies";
 
@@ -92,6 +92,7 @@ describe("GET /api/backend/[...path] — access-token refresh-on-401/absent", ()
     const res = await GET(makeRequest(), { params: Promise.resolve({ path: ["workspaces"] }) });
 
     expect(res.status).toBe(401);
+    expect((await res.json()).code).toBe("AUTH_TOKEN_EXPIRED");
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -153,7 +154,14 @@ describe("GET /api/backend/[...path] — access-token refresh-on-401/absent", ()
   it("audit remediation: PUT is proxied (it used to 405)", async () => {
     mockCookieStore.set(ACCESS_TOKEN_COOKIE, "valid-access-token");
     fetchSpy.mockResolvedValue(jsonResponse({ data: { ok: true } }, 200));
-    const request = new NextRequest("http://localhost:3400/api/backend/workspaces/w1/publishing/accounts/a1/credential", { method: "PUT", body: JSON.stringify({ secret: "x" }) });
+    // Updated with the CSRF hardening: a write must now declare JSON and
+    // come from this app's own origin, as every real call from
+    // lib/api-client.ts does. (This request used to carry neither.)
+    const request = new NextRequest("http://localhost:3400/api/backend/workspaces/w1/publishing/accounts/a1/credential", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Origin: "http://localhost:3400" },
+      body: JSON.stringify({ secret: "x" }),
+    });
 
     const res = await PUT(request, { params: Promise.resolve({ path: ["workspaces", "w1", "publishing", "accounts", "a1", "credential"] }) });
 
@@ -183,5 +191,204 @@ describe("GET /api/backend/[...path] — access-token refresh-on-401/absent", ()
       expect(res.status).toBe(200);
       expect(setCookieValue(res, ACCESS_TOKEN_COOKIE)).toBe("new-access-token");
     }
+  });
+
+  describe("audit remediation — a session the backend has refused is ended, not left to bounce", () => {
+    function clearsCookie(res: Response, name: string): boolean {
+      return res.headers.getSetCookie().some((c) => c.startsWith(`${name}=;`) && /Expires=Thu, 01 Jan 1970|Max-Age=0/i.test(c));
+    }
+
+    it("REGRESSION: revoked access token + refused refresh token → 401 with both cookies cleared", async () => {
+      mockCookieStore.set(ACCESS_TOKEN_COOKIE, "revoked-access-token");
+      mockCookieStore.set(REFRESH_TOKEN_COOKIE, "revoked-refresh-token");
+      fetchSpy
+        .mockResolvedValueOnce(jsonResponse({ code: "AUTH_SESSION_REVOKED", message: "Session revoked." }, 401))
+        .mockResolvedValueOnce(jsonResponse({ code: "AUTH_TOKEN_INVALID" }, 401));
+
+      const res = await GET(makeRequest(), { params: Promise.resolve({ path: ["workspaces"] }) });
+
+      expect(res.status).toBe(401);
+      expect((await res.json()).code).toBe("AUTH_SESSION_REVOKED");
+      expect(clearsCookie(res, ACCESS_TOKEN_COOKIE)).toBe(true);
+      expect(clearsCookie(res, REFRESH_TOKEN_COOKIE)).toBe(true);
+    });
+
+    it("rejected access token and no refresh cookie at all → cookies cleared", async () => {
+      mockCookieStore.set(ACCESS_TOKEN_COOKIE, "revoked-access-token");
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ code: "AUTH_TOKEN_EXPIRED" }, 401));
+
+      const res = await GET(makeRequest(), { params: Promise.resolve({ path: ["workspaces"] }) });
+
+      expect(res.status).toBe(401);
+      expect(clearsCookie(res, ACCESS_TOKEN_COOKIE)).toBe(true);
+      expect(clearsCookie(res, REFRESH_TOKEN_COOKIE)).toBe(true);
+    });
+
+    it("absent access token + refused refresh token → cookies cleared", async () => {
+      mockCookieStore.set(REFRESH_TOKEN_COOKIE, "stale-refresh-token");
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ code: "AUTH_TOKEN_REUSE_DETECTED" }, 401));
+
+      const res = await GET(makeRequest(), { params: Promise.resolve({ path: ["workspaces"] }) });
+
+      expect(res.status).toBe(401);
+      expect(clearsCookie(res, REFRESH_TOKEN_COOKIE)).toBe(true);
+    });
+
+    it("a non-401 error (403, 404, 500) never touches the cookies", async () => {
+      for (const status of [403, 404, 500]) {
+        mockCookieStore.set(ACCESS_TOKEN_COOKIE, "valid-access-token");
+        fetchSpy.mockResolvedValueOnce(jsonResponse({ code: "X" }, status));
+        const res = await GET(makeRequest(), { params: Promise.resolve({ path: ["workspaces"] }) });
+        expect(res.status).toBe(status);
+        expect(res.headers.getSetCookie()).toEqual([]);
+      }
+    });
+  });
+
+  describe("audit remediation — a refresh that lost a race is not a sign-out", () => {
+    it("returns 401 AUTH_REFRESH_IN_PROGRESS and leaves the cookies alone", async () => {
+      mockCookieStore.set(REFRESH_TOKEN_COOKIE, "racing-refresh-token");
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ code: "AUTH_TOKEN_ROTATION_IN_PROGRESS" }, 401));
+
+      const res = await GET(makeRequest(), { params: Promise.resolve({ path: ["workspaces"] }) });
+
+      expect(res.status).toBe(401);
+      expect((await res.json()).code).toBe("AUTH_REFRESH_IN_PROGRESS");
+      expect(res.headers.getSetCookie()).toEqual([]);
+    });
+
+    it("an unreachable backend during refresh is a 502, not a sign-out", async () => {
+      mockCookieStore.set(ACCESS_TOKEN_COOKIE, "expired-access-token");
+      mockCookieStore.set(REFRESH_TOKEN_COOKIE, "probably-fine");
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ code: "AUTH_TOKEN_EXPIRED" }, 401)).mockRejectedValueOnce(new TypeError("fetch failed"));
+
+      const res = await GET(makeRequest(), { params: Promise.resolve({ path: ["workspaces"] }) });
+
+      expect(res.status).toBe(502);
+      expect((await res.json()).code).toBe("BACKEND_UNAVAILABLE");
+      expect(res.headers.getSetCookie()).toEqual([]);
+    });
+
+    it("forwards the browser's User-Agent on the refresh call", async () => {
+      mockCookieStore.set(REFRESH_TOKEN_COOKIE, "valid-refresh-token");
+      fetchSpy
+        .mockResolvedValueOnce(jsonResponse({ data: { access_token: "new-access-token" } }, 200, `${REFRESH_TOKEN_COOKIE}=new-refresh-token; Path=/`))
+        .mockResolvedValueOnce(jsonResponse({ data: [] }, 200));
+      const request = new NextRequest("https://staging.myevmedia.com/api/backend/workspaces", { headers: { "user-agent": "Mozilla/5.0 (Test Browser)" } });
+
+      await GET(request, { params: Promise.resolve({ path: ["workspaces"] }) });
+
+      expect(String(fetchSpy.mock.calls[0][0])).toMatch(/\/auth\/refresh$/);
+      expect(fetchSpy.mock.calls[0][1].headers["User-Agent"]).toBe("Mozilla/5.0 (Test Browser)");
+    });
+  });
+
+  describe("audit remediation — CSRF: writes must be same-origin JSON", () => {
+    const url = "https://staging.myevmedia.com/api/backend/workspaces/w1/projects";
+    const params = { params: Promise.resolve({ path: ["workspaces", "w1", "projects"] }) };
+    const sameOrigin = { Origin: "https://staging.myevmedia.com", "Content-Type": "application/json" };
+
+    beforeEach(() => {
+      mockCookieStore.set(ACCESS_TOKEN_COOKIE, "valid-access-token");
+      fetchSpy.mockResolvedValue(jsonResponse({ data: { ok: true } }, 201));
+    });
+
+    it("forwards a same-origin JSON POST", async () => {
+      const res = await POST(new NextRequest(url, { method: "POST", headers: sameOrigin, body: JSON.stringify({ name: "p" }) }), params);
+      expect(res.status).toBe(201);
+      expect(fetchSpy.mock.calls[0][1].body).toBe(JSON.stringify({ name: "p" }));
+      expect(fetchSpy.mock.calls[0][1].headers["Content-Type"]).toBe("application/json");
+    });
+
+    it("forwards a same-origin POST with no body (e.g. approve/publish)", async () => {
+      const res = await POST(new NextRequest(url, { method: "POST", headers: { Origin: "https://staging.myevmedia.com" } }), params);
+      expect(res.status).toBe(201);
+      expect(fetchSpy.mock.calls[0][1].body).toBeUndefined();
+    });
+
+    it("forwards a same-origin DELETE", async () => {
+      const res = await DELETE(new NextRequest(url, { method: "DELETE", headers: { Origin: "https://staging.myevmedia.com" } }), params);
+      expect(res.status).toBe(201);
+      expect(fetchSpy.mock.calls[0][1].method).toBe("DELETE");
+    });
+
+    it.each([
+      ["another site's Origin", { Origin: "https://evil.example", "Content-Type": "application/json" }],
+      ["an opaque Origin (sandboxed frame)", { Origin: "null", "Content-Type": "application/json" }],
+      ["no Origin and no Referer", { "Content-Type": "application/json" }],
+      ["another site's Referer", { Referer: "https://evil.example/page", "Content-Type": "application/json" }],
+    ])("rejects a POST with %s — 403, backend never called", async (_label, headers) => {
+      const res = await POST(new NextRequest(url, { method: "POST", headers, body: JSON.stringify({ name: "p" }) }), params);
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ code: "CSRF_ORIGIN_MISMATCH", message: expect.any(String) });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it.each(["text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"])(
+      "rejects a same-origin POST whose body is declared as %s (the types a cross-site form can send)",
+      async (contentType) => {
+        const res = await POST(new NextRequest(url, { method: "POST", headers: { Origin: "https://staging.myevmedia.com", "Content-Type": contentType }, body: JSON.stringify({ name: "p" }) }), params);
+        expect(res.status).toBe(403);
+        expect((await res.json()).code).toBe("CSRF_CONTENT_TYPE");
+        expect(fetchSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it("a cross-site DELETE is rejected too", async () => {
+      const res = await DELETE(new NextRequest(url, { method: "DELETE", headers: { Origin: "https://evil.example" } }), params);
+      expect(res.status).toBe(403);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it("GET is not subject to the origin check (top-level navigations and plain reads carry no Origin)", async () => {
+      const res = await GET(new NextRequest(url), params);
+      expect(res.status).toBe(201);
+    });
+  });
+
+  describe("audit remediation — body size cap and backend timeouts", () => {
+    const url = "https://staging.myevmedia.com/api/backend/workspaces/w1/projects";
+    const params = { params: Promise.resolve({ path: ["workspaces", "w1", "projects"] }) };
+    const headers = { Origin: "https://staging.myevmedia.com", "Content-Type": "application/json" };
+
+    beforeEach(() => mockCookieStore.set(ACCESS_TOKEN_COOKIE, "valid-access-token"));
+
+    it("rejects on a too-large Content-Length without reading the body — 413", async () => {
+      const res = await POST(new NextRequest(url, { method: "POST", headers: { ...headers, "Content-Length": String(1024 * 1024 + 1) }, body: "{}" }), params);
+      expect(res.status).toBe(413);
+      expect((await res.json()).code).toBe("REQUEST_TOO_LARGE");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it("rejects an over-limit body even when Content-Length does not say so — 413", async () => {
+      const res = await POST(new NextRequest(url, { method: "POST", headers, body: JSON.stringify({ body: "x".repeat(1024 * 1024) }) }), params);
+      expect(res.status).toBe(413);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it("accepts the largest legitimate body (a 200,000-character article)", async () => {
+      fetchSpy.mockResolvedValue(jsonResponse({ data: {} }, 200));
+      const res = await POST(new NextRequest(url, { method: "POST", headers, body: JSON.stringify({ body: "é".repeat(200_000) }) }), params);
+      expect(res.status).toBe(200);
+    });
+
+    it("every backend call carries a timeout signal", async () => {
+      fetchSpy.mockResolvedValue(jsonResponse({ data: [] }, 200));
+      await GET(makeRequest(), { params: Promise.resolve({ path: ["workspaces"] }) });
+      expect(fetchSpy.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+    });
+
+    it("a backend timeout is a clean 504", async () => {
+      fetchSpy.mockRejectedValue(Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }));
+      const res = await GET(makeRequest(), { params: Promise.resolve({ path: ["workspaces"] }) });
+      expect(res.status).toBe(504);
+      expect(await res.json()).toMatchObject({ code: "BACKEND_TIMEOUT", message: expect.any(String) });
+    });
+
+    it("an unreachable backend is a clean 502", async () => {
+      fetchSpy.mockRejectedValue(new TypeError("fetch failed"));
+      const res = await GET(makeRequest(), { params: Promise.resolve({ path: ["workspaces"] }) });
+      expect(res.status).toBe(502);
+    });
   });
 });

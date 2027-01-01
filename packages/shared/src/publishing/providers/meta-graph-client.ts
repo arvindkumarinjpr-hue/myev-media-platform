@@ -96,6 +96,34 @@ export function classifyMetaGraphFailure(status: number, json: unknown, operatio
   return new PublishingProviderPermanentError("META_MALFORMED_RESPONSE", detail);
 }
 
+// 1 = "An unknown error occurred", 2 = "Service temporarily unavailable"
+// — Meta's own catch-all codes, which say nothing about whether the
+// request's side effect happened.
+const INDETERMINATE_ERROR_CODES = new Set([1, 2]);
+
+/**
+ * Audit remediation — true only when Meta's answer PROVES a write call
+ * was not carried out: a 4xx HTTP response carrying Meta's own structured
+ * `{error: {...}}` body (the request was parsed and explicitly refused).
+ * Deliberately false for everything that leaves the outcome open — a 5xx
+ * (the request may have been processed before the failure), a 2xx with an
+ * unexpected body, a response with no structured error (a proxy/CDN page),
+ * Meta's catch-all unknown/unavailable codes, and anything Meta itself
+ * flags `is_transient`. A network error or timeout never reaches this
+ * function at all (MetaGraphClient throws before there is a response).
+ * Callers use this to decide whether an "attempted" checkpoint may be
+ * cleared; when in doubt it must stay, so "false" is always the safe
+ * answer.
+ */
+export function isDefiniteMetaGraphRejection(status: number, json: unknown): boolean {
+  if (status < 400 || status > 499) return false;
+  const error = parseMetaGraphError(json);
+  if (!error) return false;
+  if (error.is_transient === true) return false;
+  if (error.code !== undefined && INDETERMINATE_ERROR_CODES.has(error.code)) return false;
+  return true;
+}
+
 /**
  * Module 9 Phase 9.6 — the ONE focused HTTP client FacebookChannelProvider
  * and InstagramChannelProvider both use (Part U/D: "shared: auth parsing,

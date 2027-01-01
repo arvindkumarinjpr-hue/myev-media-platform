@@ -14,8 +14,21 @@ export async function login(email: string, password: string): Promise<{ user: Cu
   return payload.data;
 }
 
-export async function logout(): Promise<void> {
-  await fetch("/api/auth/logout", { method: "POST" });
+/**
+ * Never throws. Signing out is something the user must always be able to
+ * finish: a rejected promise here used to leave the button on
+ * "Signing out…" for good. Resolves to whether this browser's session
+ * cookies were actually cleared, so the caller can still navigate to
+ * /login either way and only needs to re-enable its button when they
+ * were not.
+ */
+export async function logout(): Promise<boolean> {
+  try {
+    const res = await fetch("/api/auth/logout", { method: "POST" });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 /**

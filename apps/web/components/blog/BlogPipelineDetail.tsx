@@ -5,6 +5,7 @@ import Link from "next/link";
 import { blogApi } from "../../lib/api/blog";
 import { ApiError, friendlyMessage } from "../../lib/errors";
 import { hasPermission } from "../../lib/permissions";
+import { useActionLock, type ActionControl } from "../../lib/useActionLock";
 import { useSession } from "../../contexts/session-context";
 import type { BlogPipeline, BlogScoreFeedback } from "../../lib/types";
 import { Alert } from "../ui/Alert";
@@ -12,7 +13,8 @@ import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Card } from "../ui/Card";
 import { DescriptionList } from "../ui/DescriptionList";
-import { LoadingState } from "../ui/Feedback";
+import { ConnectionNotice } from "../ui/ConnectionNotice";
+import { ErrorBanner, LoadingState } from "../ui/Feedback";
 import { Meter } from "../ui/Meter";
 import { Stepper } from "../ui/Stepper";
 import { Textarea } from "../ui/Textarea";
@@ -47,27 +49,38 @@ interface Caps {
 
 export function BlogPipelineDetail({ workspaceId, itemId }: { workspaceId: string; itemId: string }) {
   const { permissions } = useSession();
-  const { pipeline, error, applyResult } = useBlogPipeline(workspaceId, itemId);
+  const { pipeline, error, retrying, refetch, applyResult } = useBlogPipeline(workspaceId, itemId);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  // One action at a time: a second click — on any button — is refused
+  // while one is in flight, and every other button is disabled meanwhile.
+  const { runExclusive, control } = useActionLock();
 
   const run = useCallback(
     async (key: string, runner: () => Promise<BlogPipeline>) => {
-      setBusyAction(key);
-      setActionError(null);
-      try {
-        applyResult(await runner());
-      } catch (err) {
-        setActionError(err instanceof ApiError ? err.message : friendlyMessage(err));
-      } finally {
-        setBusyAction(null);
-      }
+      await runExclusive(key, async () => {
+        setActionError(null);
+        try {
+          applyResult(await runner());
+        } catch (err) {
+          setActionError(err instanceof ApiError ? err.message : friendlyMessage(err));
+        }
+      });
     },
-    [applyResult],
+    [applyResult, runExclusive],
   );
 
-  if (error && !pipeline) return <Alert tone="danger">{error}</Alert>;
-  if (!pipeline) return <LoadingState label="Loading blog pipeline…" />;
+  if (!pipeline) {
+    // Nothing to show yet. A failure that will not fix itself (not found,
+    // no permission) is reported with a way to try again; a connection
+    // problem keeps loading and says so.
+    if (error && !retrying) return <ErrorBanner message={error} onRetry={refetch} />;
+    return (
+      <>
+        <LoadingState label="Loading blog pipeline…" />
+        {retrying && <ConnectionNotice hasData={false} />}
+      </>
+    );
+  }
 
   const p = pipeline;
   const caps: Caps = {
@@ -79,7 +92,7 @@ export function BlogPipelineDetail({ workspaceId, itemId }: { workspaceId: strin
   };
   const stage = deriveStage(p);
   const mutable = p.contentItem.status === "IN_PROGRESS" || p.contentItem.status === "DRAFT";
-  const busy = (k: string) => busyAction === k;
+  const busy = control;
   const ctx = { workspaceId, itemId, p, caps, run, busy, mutable };
 
   return (
@@ -106,10 +119,14 @@ export function BlogPipelineDetail({ workspaceId, itemId }: { workspaceId: strin
         <Stepper steps={PIPELINE_STEPS.map((s) => ({ id: s.id, label: s.label }))} current={currentStepIndex(p)} />
       </Card>
 
-      {error && (
-        <Alert tone="warning" role="status">
-          {error} — showing the last loaded state.
-        </Alert>
+      {retrying ? (
+        <ConnectionNotice hasData />
+      ) : (
+        error && (
+          <Alert tone="warning" role="status">
+            {error} — showing the last loaded state.
+          </Alert>
+        )
       )}
       {actionError && (
         <Alert tone="danger" role="alert">
@@ -137,7 +154,8 @@ interface PanelCtx {
   p: BlogPipeline;
   caps: Caps;
   run: (key: string, runner: () => Promise<BlogPipeline>) => Promise<void>;
-  busy: (k: string) => boolean;
+  /** Button state for an action: a spinner on the one running, disabled on every other while it runs. */
+  busy: (k: string, alsoDisabled?: boolean) => ActionControl;
   mutable: boolean;
 }
 
@@ -199,17 +217,17 @@ function BriefPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: PanelC
         caps.edit && mutable ? (
           <>
             {(s.status === "PENDING" || s.status === "FAILED") && (
-              <Button size="sm" loading={busy("brief.gen")} onClick={() => run("brief.gen", () => blogApi.generateBrief(workspaceId, itemId))}>
+              <Button size="sm" {...busy("brief.gen")} onClick={() => run("brief.gen", () => blogApi.generateBrief(workspaceId, itemId))}>
                 {s.status === "FAILED" ? "Regenerate brief" : "Generate brief"}
               </Button>
             )}
             {(s.status === "READY" || s.status === "APPROVED") && (
-              <Button size="sm" variant="secondary" loading={busy("brief.regen")} onClick={() => run("brief.regen", () => blogApi.generateBrief(workspaceId, itemId))}>
+              <Button size="sm" variant="secondary" {...busy("brief.regen")} onClick={() => run("brief.regen", () => blogApi.generateBrief(workspaceId, itemId))}>
                 Regenerate
               </Button>
             )}
             {s.status === "READY" && (
-              <Button size="sm" loading={busy("brief.approve")} onClick={() => run("brief.approve", () => blogApi.approveBrief(workspaceId, itemId))}>
+              <Button size="sm" {...busy("brief.approve")} onClick={() => run("brief.approve", () => blogApi.approveBrief(workspaceId, itemId))}>
                 Approve brief
               </Button>
             )}
@@ -267,17 +285,17 @@ function OutlinePanel({ workspaceId, itemId, p, caps, run, busy, mutable }: Pane
         caps.edit && mutable ? (
           <>
             {prereqMet && (s.status === "PENDING" || s.status === "FAILED") && (
-              <Button size="sm" loading={busy("outline.gen")} onClick={() => run("outline.gen", () => blogApi.generateOutline(workspaceId, itemId))}>
+              <Button size="sm" {...busy("outline.gen")} onClick={() => run("outline.gen", () => blogApi.generateOutline(workspaceId, itemId))}>
                 {s.status === "FAILED" ? "Regenerate outline" : "Generate outline"}
               </Button>
             )}
             {(s.status === "READY" || s.status === "APPROVED") && (
-              <Button size="sm" variant="secondary" loading={busy("outline.regen")} onClick={() => run("outline.regen", () => blogApi.generateOutline(workspaceId, itemId))}>
+              <Button size="sm" variant="secondary" {...busy("outline.regen")} onClick={() => run("outline.regen", () => blogApi.generateOutline(workspaceId, itemId))}>
                 Regenerate
               </Button>
             )}
             {s.status === "READY" && (
-              <Button size="sm" loading={busy("outline.approve")} onClick={() => run("outline.approve", () => blogApi.approveOutline(workspaceId, itemId))}>
+              <Button size="sm" {...busy("outline.approve")} onClick={() => run("outline.approve", () => blogApi.approveOutline(workspaceId, itemId))}>
                 Approve outline
               </Button>
             )}
@@ -334,12 +352,12 @@ function DraftPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: PanelC
         caps.edit && mutable ? (
           <>
             {prereqMet && (s.status === "PENDING" || s.status === "FAILED") && (
-              <Button size="sm" loading={busy("draft.gen")} onClick={() => run("draft.gen", () => blogApi.generateDraft(workspaceId, itemId))}>
+              <Button size="sm" {...busy("draft.gen")} onClick={() => run("draft.gen", () => blogApi.generateDraft(workspaceId, itemId))}>
                 {s.status === "FAILED" ? "Regenerate draft" : "Generate draft"}
               </Button>
             )}
             {s.status === "READY" && (
-              <Button size="sm" variant="secondary" loading={busy("draft.regen")} onClick={() => run("draft.regen", () => blogApi.generateDraft(workspaceId, itemId))}>
+              <Button size="sm" variant="secondary" {...busy("draft.regen")} onClick={() => run("draft.regen", () => blogApi.generateDraft(workspaceId, itemId))}>
                 Regenerate draft
               </Button>
             )}
@@ -415,12 +433,12 @@ function SeoPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: PanelCtx
         caps.seoEdit && mutable ? (
           <>
             {prereqMet && (s.status === "PENDING" || s.status === "FAILED") && (
-              <Button size="sm" loading={busy("seo.gen")} onClick={() => run("seo.gen", () => blogApi.generateSeo(workspaceId, itemId))}>
+              <Button size="sm" {...busy("seo.gen")} onClick={() => run("seo.gen", () => blogApi.generateSeo(workspaceId, itemId))}>
                 {s.status === "FAILED" ? "Regenerate SEO" : "Generate SEO"}
               </Button>
             )}
             {s.status === "READY" && (
-              <Button size="sm" variant="secondary" loading={busy("seo.regen")} onClick={() => run("seo.regen", () => blogApi.generateSeo(workspaceId, itemId))}>
+              <Button size="sm" variant="secondary" {...busy("seo.regen")} onClick={() => run("seo.regen", () => blogApi.generateSeo(workspaceId, itemId))}>
                 Regenerate
               </Button>
             )}
@@ -464,7 +482,7 @@ function InternalLinkingPanel({ workspaceId, itemId, p, caps, run, busy, mutable
       description="Deterministic, editorial internal-link recommendations from already-approved Blog articles — reviewed and approved by a human, never inserted automatically."
       actions={
         caps.edit && mutable && s.status === "PENDING" && prereqMet ? (
-          <Button size="sm" loading={busy("link.run")} onClick={() => run("link.run", () => blogApi.runInternalLinking(workspaceId, itemId))}>
+          <Button size="sm" {...busy("link.run")} onClick={() => run("link.run", () => blogApi.runInternalLinking(workspaceId, itemId))}>
             Complete internal-linking stage
           </Button>
         ) : undefined
@@ -496,7 +514,7 @@ function QaPanel({ workspaceId, itemId, p, caps, run, busy, mutable }: PanelCtx)
       description="Six deterministic checks: grammar, readability, structure, keyword stuffing, duplicate content and brand compliance."
       actions={
         caps.edit && mutable && prereqMet && (s.status === "PENDING" || s.checks.length > 0) ? (
-          <Button size="sm" variant={s.status === "COMPLETED" ? "secondary" : "primary"} loading={busy("qa.run")} onClick={() => run("qa.run", () => blogApi.runQa(workspaceId, itemId))}>
+          <Button size="sm" variant={s.status === "COMPLETED" ? "secondary" : "primary"} {...busy("qa.run")} onClick={() => run("qa.run", () => blogApi.runQa(workspaceId, itemId))}>
             {s.status === "COMPLETED" ? "Re-run QA" : "Run QA"}
           </Button>
         ) : undefined
@@ -568,7 +586,7 @@ function ScorePanel({ workspaceId, itemId, p, caps, run, busy, mutable }: PanelC
       description="An explainable 0–100 score across the five universal categories plus the Blog dimension. The article must reach the pass threshold before it can go to human review."
       actions={
         caps.seoScore && mutable && prereqMet ? (
-          <Button size="sm" variant={s.status === "COMPLETED" ? "secondary" : "primary"} loading={busy("score.run")} onClick={() => run("score.run", () => blogApi.runScore(workspaceId, itemId))}>
+          <Button size="sm" variant={s.status === "COMPLETED" ? "secondary" : "primary"} {...busy("score.run")} onClick={() => run("score.run", () => blogApi.runScore(workspaceId, itemId))}>
             {s.status === "COMPLETED" ? "Re-score" : "Run content score"}
           </Button>
         ) : undefined
@@ -673,14 +691,13 @@ function ReviewPanel({ workspaceId, itemId, p, caps, run, busy }: PanelCtx) {
             </label>
             <Textarea id="review-comment" rows={2} value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Optional for approve, required for reject" />
             <div className={styles.panelActions}>
-              <Button size="sm" loading={busy("approve")} onClick={() => run("approve", () => blogApi.approve(workspaceId, itemId, comment.trim() || undefined))}>
+              <Button size="sm" {...busy("approve")} onClick={() => run("approve", () => blogApi.approve(workspaceId, itemId, comment.trim() || undefined))}>
                 Approve
               </Button>
               <Button
                 size="sm"
                 variant="danger"
-                disabled={!comment.trim()}
-                loading={busy("reject")}
+                {...busy("reject", !comment.trim())}
                 onClick={() => run("reject", () => blogApi.reject(workspaceId, itemId, comment.trim()))}
               >
                 Reject
@@ -702,7 +719,7 @@ function ReviewPanel({ workspaceId, itemId, p, caps, run, busy }: PanelCtx) {
       description="Once every quality gate passes, submit the article to a human reviewer. It goes through the Blog pipeline — the generic content route can't skip these gates."
       actions={
         caps.edit ? (
-          <Button size="sm" disabled={!p.canSubmitForReview} loading={busy("submit")} onClick={() => run("submit", () => blogApi.submitForReview(workspaceId, itemId))}>
+          <Button size="sm" {...busy("submit", !p.canSubmitForReview)} onClick={() => run("submit", () => blogApi.submitForReview(workspaceId, itemId))}>
             Submit for review
           </Button>
         ) : undefined

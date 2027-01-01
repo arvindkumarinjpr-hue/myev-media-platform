@@ -1,5 +1,5 @@
 import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
-import { assertOrdinaryRetryAllowed, assertPublicationTargetTransition } from "@myev/shared";
+import { assertOrdinaryRetryAllowed, assertPublicationTargetTransition, PUBLISHING_DISPATCH_FAILED } from "@myev/shared";
 import type { BackgroundJob, PublicationTarget } from "../../../generated/prisma";
 import { BackgroundJobsService } from "../background-jobs/background-jobs.service";
 import { PrismaService } from "../../prisma/prisma.service";
@@ -43,9 +43,10 @@ interface RequestContext {
  * meaningfully complex, already-correct idempotency/fingerprint/replay
  * logic) — reuse over duplication, consistent with this phase's own
  * "share business rules, duplicate only mechanical fetches" boundary.
- * A future hardening pass should reconcile stuck QUEUED targets with no
- * BackgroundJob, the same open item BackgroundJobsService.enqueue()'s
- * own doc comment already flags for its own callers.
+ * Audit remediation: that gap is now closed from both sides — an enqueue
+ * that throws moves the target QUEUED -> FAILED here, and a crash
+ * between the two is caught by the worker's PublishingStaleTargetSweeper
+ * (a QUEUED target with no live execution job becomes FAILED, retryable).
  */
 @Injectable()
 export class PublishingDispatchService {
@@ -125,15 +126,42 @@ export class PublishingDispatchService {
     // incremented above) mints the next generation's own distinct key.
     const idempotencyKey = `publishing:target:${target.publicId}:generation:${target.retryCount}`;
 
-    const job = await this.backgroundJobs.enqueue({
-      workspaceId,
-      jobType: "publishing.execute.v1",
-      payload: { workspacePublicId, publicationTargetPublicId: target.publicId },
-      createdByUserId: actorUserId,
-      idempotencyKey,
-    });
+    let job: BackgroundJob;
+    try {
+      job = await this.backgroundJobs.enqueue({
+        workspaceId,
+        jobType: "publishing.execute.v1",
+        payload: { workspacePublicId, publicationTargetPublicId: target.publicId },
+        createdByUserId: actorUserId,
+        idempotencyKey,
+      });
+    } catch (error) {
+      // Audit remediation: the target is already committed QUEUED, and
+      // QUEUED can be cancelled but not retried — so a failed enqueue
+      // used to strand it (enqueue() marks its own job FAILED, nothing
+      // touched the target). Move it QUEUED -> FAILED so the caller's
+      // error is matched by a state they can act on: the ordinary retry
+      // (FAILED -> QUEUED, next generation, a fresh job) works at once.
+      // Guarded on this exact generation still being QUEUED, so a worker
+      // that did receive the job and claimed the target always wins. A
+      // crash before this line is covered by the worker's own
+      // PublishingStaleTargetSweeper (QUEUED with no live job -> FAILED).
+      await this.failUndispatchedTarget(target.id, target.retryCount).catch(() => undefined);
+      throw error;
+    }
 
     return { target, job };
+  }
+
+  private async failUndispatchedTarget(targetId: string, generation: number): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      const failed = await tx.publicationTarget.updateMany({
+        where: { id: targetId, status: "QUEUED", retryCount: generation },
+        data: { status: "FAILED", lastErrorCode: PUBLISHING_DISPATCH_FAILED, lastErrorMessageSafe: "This publication could not be handed to the publishing queue. It is safe to retry." },
+      });
+      if (failed.count !== 1) return;
+      await tx.publishAttempt.create({ data: { publicationTargetId: targetId, fromStatus: "QUEUED", toStatus: "FAILED", detail: { errorCode: PUBLISHING_DISPATCH_FAILED, classification: "retryable" } } });
+    });
   }
 
   /**
@@ -160,7 +188,20 @@ export class PublishingDispatchService {
         translatePublishingDomainError(error);
       }
 
-      const updated = await tx.publicationTarget.update({ where: { id: target.id }, data: { status: "CANCELLED", cancelledAt: new Date() } });
+      // Audit remediation: status-guarded, like dispatchTarget above. The
+      // read and this write are separate statements, so an unconditional
+      // update could cancel a target a worker had claimed in between —
+      // overwriting PUBLISHING (the post then goes out under a CANCELLED
+      // target) or even a just-recorded PUBLISHED. Only a cancel whose
+      // target is still in the status that was validated may proceed.
+      const cancelled = await tx.publicationTarget.updateMany({ where: { id: target.id, status: target.status }, data: { status: "CANCELLED", cancelledAt: new Date() } });
+      if (cancelled.count !== 1) {
+        throw new ConflictException({
+          code: PUBLISHING_ERRORS.PUBLISHING_TARGET_INVALID_TRANSITION,
+          message: "This publication target was changed by another request. Reload and try again.",
+        });
+      }
+      const updated = await tx.publicationTarget.findUniqueOrThrow({ where: { id: target.id } });
       await tx.publishAttempt.create({ data: { publicationTargetId: target.id, fromStatus: target.status, toStatus: "CANCELLED", detail: { trigger: "manual_cancel" } } });
 
       await tx.scheduledJob.updateMany({

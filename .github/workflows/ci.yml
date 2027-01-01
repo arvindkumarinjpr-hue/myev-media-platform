@@ -6,6 +6,19 @@ on:
   pull_request:
     branches: [main]
 
+# Audit remediation: least privilege. Without this block the workflow token
+# gets the repository's default permissions (read/write on older
+# repositories). Every job here only checks the code out and runs it —
+# nothing pushes, comments, or publishes — so read access to contents is
+# all any of them needs. A job that later needs more must ask for it itself.
+permissions:
+  contents: read
+
+# Audit remediation: every action below is pinned to a full commit SHA (a
+# tag can be moved to different code; a SHA cannot), with the release it
+# corresponds to in the trailing comment. Dependabot's github-actions
+# ecosystem (.github/dependabot.yml) keeps both in step.
+
 jobs:
   validate:
     name: Lint, Typecheck, Test, Build
@@ -16,13 +29,13 @@ jobs:
     # rather than merely slow.
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 11.17.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           cache: "pnpm"
@@ -59,7 +72,7 @@ jobs:
     # over the prior ~2.5-minute baseline.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Validate docker compose config
         run: docker compose -f docker/docker-compose.yml config
@@ -160,7 +173,11 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       mailpit:
-        image: axllent/mailpit:latest
+        # Same pinned version as docker/docker-compose.yml, so CI tests
+        # against what the stack runs. Dependabot does not update service
+        # container images in a workflow: bump this by hand when the
+        # compose file's tag is bumped.
+        image: axllent/mailpit:v1.30.6
         ports:
           - 1025:1025
           - 8025:8025
@@ -220,13 +237,13 @@ jobs:
       WORKER_QUEUES: SYSTEM,AI,PUBLISHING
       WORKER_APPLICATION_VERSION: ci-e2e
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 11.17.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           cache: "pnpm"

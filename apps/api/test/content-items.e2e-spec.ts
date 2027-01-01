@@ -217,6 +217,54 @@ describe("Content items (e2e)", () => {
       const allowed = await request(ctx.app.getHttpServer()).delete(base).set(auth);
       expect(allowed.status).toBeLessThan(300);
     });
+
+    it("archiving an APPROVED item does not launder the approver requirement: archive-then-delete by an editor is still refused", async () => {
+      const owner = await loginAsPlatformOwner(ctx);
+      const ws = await createWorkspaceAsOwner(ctx, owner.accessToken);
+      const auth = { Authorization: `Bearer ${owner.accessToken}`, "X-Workspace-Id": ws.publicId };
+      const editor = await addMember(ctx, ws.publicId, "video-editor-archive-delete", "Video Editor");
+      const editorAuth = { Authorization: `Bearer ${editor.accessToken}`, "X-Workspace-Id": ws.publicId };
+
+      const approved = await createVideoItem(ctx, owner.accessToken, ws.publicId);
+      const base = `/api/v1/workspaces/${ws.publicId}/content-items/${approved.publicId}`;
+      await request(ctx.app.getHttpServer()).post(`${base}/start`).set(auth).expect(200);
+      await request(ctx.app.getHttpServer()).post(`${base}/submit-for-review`).set(auth).send({}).expect(200);
+      await request(ctx.app.getHttpServer()).post(`${base}/approve`).set(auth).send({}).expect(200);
+
+      // Archiving needs only edit permission — that part is unchanged.
+      await request(ctx.app.getHttpServer()).post(`${base}/archive`).set(editorAuth).expect(200);
+      const denied = await request(ctx.app.getHttpServer()).delete(base).set(editorAuth);
+      expect(denied.status).toBe(403);
+      expect(denied.body.code).toBe("CONTENT_ITEM_DELETE_REQUIRES_APPROVER");
+      const row = await ctx.prisma.contentItem.findUniqueOrThrow({ where: { publicId: approved.publicId } });
+      expect(row.status).toBe("ARCHIVED");
+      expect(row.deletedAt).toBeNull();
+
+      // Someone who could have approved it may still delete the archived item.
+      const allowed = await request(ctx.app.getHttpServer()).delete(base).set(auth);
+      expect(allowed.status).toBeLessThan(300);
+
+      // An item archived from DRAFT was never a review-level decision: an editor can still delete it.
+      const draft = await createVideoItem(ctx, owner.accessToken, ws.publicId);
+      const draftBase = `/api/v1/workspaces/${ws.publicId}/content-items/${draft.publicId}`;
+      await request(ctx.app.getHttpServer()).post(`${draftBase}/archive`).set(editorAuth).expect(200);
+      const draftDelete = await request(ctx.app.getHttpServer()).delete(draftBase).set(editorAuth);
+      expect(draftDelete.status).toBeLessThan(300);
+    });
+
+    it("refuses to create a SOCIAL_POST through the generic route — social posts exist only via the Social pipeline", async () => {
+      const owner = await loginAsPlatformOwner(ctx);
+      const ws = await createWorkspaceAsOwner(ctx, owner.accessToken);
+      const workspaceRow = await ctx.prisma.workspace.findUniqueOrThrow({ where: { publicId: ws.publicId } });
+      const res = await request(ctx.app.getHttpServer())
+        .post(`/api/v1/workspaces/${ws.publicId}/content-items`)
+        .set("Authorization", `Bearer ${owner.accessToken}`)
+        .set("X-Workspace-Id", ws.publicId)
+        .send({ contentType: "SOCIAL_POST", title: "Hand-made social post", body: { caption: "Not generated from any approved source.", hashtags: ["#ev"] } });
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe("CONTENT_ITEM_TYPE_VIA_PIPELINE");
+      expect(await ctx.prisma.contentItem.count({ where: { workspaceId: workspaceRow.id, contentType: "SOCIAL_POST" } })).toBe(0);
+    });
   });
 
   describe("Creation", () => {

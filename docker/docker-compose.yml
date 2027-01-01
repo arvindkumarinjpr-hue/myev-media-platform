@@ -35,6 +35,53 @@ services:
       retries: 10
     # No `ports:` — not reachable from the host. Verified in the acceptance checklist.
 
+  # Audit remediation: there was no database backup of any kind. A daily
+  # `pg_dump` of the one application database into the `postgres-backups`
+  # volume, rotated by the image itself (hard links, so the daily/weekly/
+  # monthly copies cost no extra space). Same-host only — see
+  # docs/operations/backup-restore.md for what this does NOT cover and how
+  # to restore.
+  postgres-backup:
+    # Tag = Postgres major (must match the server above: pg_dump refuses a
+    # NEWER server) + the upstream commit it was built from. Never `latest`.
+    image: prodrigestivill/postgres-backup-local:16-alpine-8cdc61e
+    restart: unless-stopped
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: myev_media
+      POSTGRES_USER: myev
+      POSTGRES_PASSWORD: myev_dev_password
+      # pg_dump options: light gzip, and no ownership/ACL statements so a
+      # dump restores cleanly into a database owned by a different role.
+      POSTGRES_EXTRA_OPTS: "-Z1 --no-owner --no-acl"
+      SCHEDULE: "@daily"
+      # Also dump on every container start, so a fresh deploy has a backup
+      # (and a broken configuration is visible) immediately, not a day later.
+      BACKUP_ON_START: "TRUE"
+      BACKUP_KEEP_DAYS: "7"
+      BACKUP_KEEP_WEEKS: "4"
+      BACKUP_KEEP_MONTHS: "6"
+      HEALTHCHECK_PORT: "8080"
+    volumes:
+      # Runs as the image's default user so it can write to a fresh named
+      # volume without a manual chown. The volume must stay on a POSIX
+      # filesystem (the rotation relies on hard links and symlinks).
+      - postgres-backups:/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - myev-internal
+    healthcheck:
+      # The image's own probe (its built-in HEALTHCHECK, restated so the
+      # interval is visible here): the scheduler answers 200 only while the
+      # last backup run succeeded.
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/ > /dev/null || exit 1"]
+      interval: 5m
+      timeout: 5s
+      retries: 3
+    # No `ports:` — the health endpoint is internal-only.
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -142,6 +189,12 @@ services:
       # only; InstagramChannelProvider needs no platform-level app credential).
       # Empty by default; set via the deployment's own secret store.
       META_APP_ID: ""
+      # Operator queue dashboard (bull-board) at /ops/queues. Off by default;
+      # to enable, set all three (the API refuses to mount it without a
+      # username and a password of at least 16 characters). Read-only.
+      # BULL_BOARD_ENABLED: "true"
+      # BULL_BOARD_USERNAME: ops
+      # BULL_BOARD_PASSWORD: <at least 16 characters, from your secret store>
     depends_on:
       postgres:
         condition: service_healthy
@@ -151,6 +204,8 @@ services:
         condition: service_healthy
       mailpit:
         condition: service_healthy
+    # In-flight requests get time to finish before SIGKILL (default is 10s).
+    stop_grace_period: 30s
     ports:
       # Host port intentionally non-default (avoids the 3000/3001 already in
       # use by another local project stack). Not the port CloudPanel will use
@@ -181,12 +236,30 @@ services:
       # it fell back to http://localhost:4000 — the web container itself —
       # so the containerised web app could not reach the API at all.
       BACKEND_API_URL: http://api:4000
+      # Set ONLY when a trusted reverse proxy in front of the web app sets
+      # X-Forwarded-For. Without it the API cannot tell clients apart, so
+      # every user shares one per-IP rate-limit bucket.
+      # WEB_TRUST_FORWARDED_FOR: "true"
     depends_on:
-      - api
+      # Healthy, not merely started: every page the web app serves calls
+      # the API, so starting first only produced errors.
+      api:
+        condition: service_healthy
     ports:
       - "127.0.0.1:3100:3000"
     networks:
       - myev-internal
+    healthcheck:
+      # The public login page: served by Next itself, no API call. Probed
+      # via the container's own hostname, not localhost — Next's standalone
+      # server binds to $HOSTNAME, which Docker sets to the container's
+      # own hostname.
+      test: ["CMD-SHELL", "wget -qO /dev/null http://$$(hostname):3000/login || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    stop_grace_period: 30s
 
   worker:
     build:
@@ -251,6 +324,16 @@ services:
         condition: service_healthy
     networks:
       - myev-internal
+    # No `healthcheck:` — there is nothing cheap to probe: no HTTP surface,
+    # and liveness is the worker_heartbeats row, which needs a database
+    # client the image does not ship as a CLI. `restart: unless-stopped`
+    # covers a crashed process; a hung one shows up as a stale heartbeat.
+    #
+    # Time to finish or hand back the job in flight before SIGKILL (default
+    # 10s). The worker's own drain window is REDIS_SHUTDOWN_DEADLINE_MS
+    # (default 5s, then it force-closes and the job is recovered as
+    # stalled) — if you raise that, keep this comfortably above it.
+    stop_grace_period: 60s
     # No `ports:` — the worker has no HTTP surface.
 
   # Module 7 Phase 7.5 — the DEDICATED render / media worker
@@ -300,10 +383,16 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      # Healthy, not merely started: this service creates the bucket on
+      # boot (MEDIA_STORAGE_AUTO_CREATE_BUCKET) and needs MinIO answering.
       minio:
-        condition: service_started
+        condition: service_healthy
     networks:
       - myev-internal
+    # No `healthcheck:` and the same `stop_grace_period` reasoning as the
+    # `worker` service above. An interrupted render is not resumable; it is
+    # recovered as a stalled job and re-run.
+    stop_grace_period: 60s
     # No `ports:` — no HTTP surface. Temp render files live on the
     # container's ephemeral disk, job-scoped + workspace-tagged, hard-
     # deleted after every job (checkpoint §28) — never a named volume.
@@ -314,5 +403,6 @@ networks:
 
 volumes:
   postgres-data:
+  postgres-backups:
   redis-data:
   minio-data:

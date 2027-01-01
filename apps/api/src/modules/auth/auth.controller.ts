@@ -14,9 +14,10 @@ import {
 import { createHash } from "node:crypto";
 import { ConfigService } from "@nestjs/config";
 import { JwtService } from "@nestjs/jwt";
-import type { Request, Response } from "express";
+import type { CookieOptions, Request, Response } from "express";
 import { CurrentUser } from "../../common/decorators/current-user.decorator";
 import { AdaptiveProtectionService } from "../../common/rate-limit/adaptive-protection.service";
+import { isInternalPeerAddress } from "../../common/rate-limit/client-address";
 import { SessionGuard, type AuthenticatedRequest } from "../../common/guards/session.guard";
 import type { AppConfig } from "../../config/configuration";
 import { AuthService } from "./auth.service";
@@ -31,6 +32,20 @@ const LOGIN_RATE_LIMIT = { limit: 10, windowSeconds: 60 };
 const FORGOT_PASSWORD_RATE_LIMIT = { limit: 5, windowSeconds: 60 };
 const LOGIN_ACCOUNT_RATE_LIMIT = { limit: 10, windowSeconds: 60 };
 const FORGOT_PASSWORD_ACCOUNT_RATE_LIMIT = { limit: 3, windowSeconds: 300 };
+// Audit remediation (re-audit): backstop budgets for requests whose peer is
+// an internal address (see isInternalPeerAddress) — i.e. the web app's
+// server-side proxy with no forwarded client IP, where `req.ip` is the
+// SAME value for every user. The tight per-IP limits above applied to that
+// one shared bucket let anyone block every login with ten junk requests a
+// minute. Sized for a whole user base behind one address, while still
+// bounding a flood; per-person protection in that topology comes from the
+// per-account limits and the failed-login lockout.
+const LOGIN_INTERNAL_PEER_RATE_LIMIT = { limit: 300, windowSeconds: 60 };
+const FORGOT_PASSWORD_INTERNAL_PEER_RATE_LIMIT = { limit: 60, windowSeconds: 60 };
+// Audit remediation (re-audit): change-password verifies the CURRENT
+// password and had no attempt limit at all, so a stolen access token was an
+// unthrottled password oracle. Keyed per user, not per IP.
+const CHANGE_PASSWORD_RATE_LIMIT = { limit: 5, windowSeconds: 900 };
 
 /** A stable, non-reversible rate-limit key for an email — the address itself never becomes a Redis key. */
 function accountKey(email: string): string {
@@ -51,13 +66,12 @@ export class AuthController {
   @Post("login")
   @HttpCode(HttpStatus.OK)
   async login(@Body() dto: LoginDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    // Audit remediation: two independent budgets. Per client IP (now the
-    // real client address — see main.ts `trust proxy`), and per target
-    // account, so that when every request arrives from one address (the
-    // web app's server-side proxy with no forwarded IP) one person's
-    // attempts no longer exhaust a single bucket shared by ALL users, and
-    // a distributed guess against one account is still slowed down.
-    await this.enforceRateLimit(`login:${req.ip}`, LOGIN_RATE_LIMIT);
+    // Audit remediation: two independent budgets. Per client IP (the real
+    // client address when main.ts `trust proxy` receives a forwarded one;
+    // a loose backstop when the peer is only an internal proxy — see
+    // enforcePeerRateLimit), and per target account, so a distributed
+    // guess against one account is still slowed down.
+    await this.enforcePeerRateLimit("login", req.ip, LOGIN_RATE_LIMIT, LOGIN_INTERNAL_PEER_RATE_LIMIT);
     await this.enforceRateLimit(`login-account:${accountKey(dto.email)}`, LOGIN_ACCOUNT_RATE_LIMIT);
 
     const result = await this.authService.login(dto.email, dto.password, {
@@ -107,14 +121,17 @@ export class AuthController {
     }
     const refreshToken = typeof req.cookies?.[REFRESH_COOKIE_NAME] === "string" ? (req.cookies[REFRESH_COOKIE_NAME] as string) : undefined;
     await this.authService.logout({ sessionPublicId, refreshToken });
-    res.clearCookie(REFRESH_COOKIE_NAME);
+    // Audit remediation (re-audit): a browser only drops a cookie when the
+    // clearing Set-Cookie names the same path it was set with. Clearing
+    // without `path` targeted "/" and left the real cookie in place.
+    res.clearCookie(REFRESH_COOKIE_NAME, this.refreshCookieOptions());
     return { data: { success: true } };
   }
 
   @Post("forgot-password")
   @HttpCode(HttpStatus.OK)
   async forgotPassword(@Body() dto: ForgotPasswordDto, @Req() req: Request) {
-    await this.enforceRateLimit(`forgot-password:${req.ip}`, FORGOT_PASSWORD_RATE_LIMIT);
+    await this.enforcePeerRateLimit("forgot-password", req.ip, FORGOT_PASSWORD_RATE_LIMIT, FORGOT_PASSWORD_INTERNAL_PEER_RATE_LIMIT);
     await this.enforceRateLimit(`forgot-password-account:${accountKey(dto.email)}`, FORGOT_PASSWORD_ACCOUNT_RATE_LIMIT);
     await this.authService.forgotPassword(dto.email, { ipAddress: req.ip, userAgent: req.headers["user-agent"] });
     // Enumeration-safe: identical response whether or not the account exists.
@@ -132,6 +149,7 @@ export class AuthController {
   @UseGuards(SessionGuard)
   @HttpCode(HttpStatus.OK)
   async changePassword(@CurrentUser() user: AuthenticatedRequest["user"], @Body() dto: ChangePasswordDto) {
+    await this.enforceRateLimit(`change-password:${user.sub}`, CHANGE_PASSWORD_RATE_LIMIT);
     const session = await this.sessionsService.findByPublicId(user.sessionId);
     await this.authService.changePassword(session!.userId, session!.id, dto.currentPassword, dto.newPassword);
     return { data: { success: true } };
@@ -153,15 +171,33 @@ export class AuthController {
     }
   }
 
+  /**
+   * The per-IP budget, applied only when `ip` is a real client address. An
+   * internal peer address is shared by every user behind that proxy, so it
+   * gets the loose backstop instead (its own key prefix, so the two budgets
+   * never mix).
+   */
+  private async enforcePeerRateLimit(
+    scope: string,
+    ip: string | undefined,
+    perClient: { limit: number; windowSeconds: number },
+    internalPeer: { limit: number; windowSeconds: number },
+  ): Promise<void> {
+    if (isInternalPeerAddress(ip)) {
+      await this.enforceRateLimit(`${scope}-internal-peer:${ip ?? "unknown"}`, internalPeer);
+      return;
+    }
+    await this.enforceRateLimit(`${scope}:${ip}`, perClient);
+  }
+
+  /** One definition for set AND clear — they must agree on path/secure/sameSite for the browser to drop the cookie. (No maxAge here: it belongs to set only.) */
+  private refreshCookieOptions(): CookieOptions {
+    const isProduction = this.config.get("env", { infer: true }) === "production";
+    return { httpOnly: true, secure: isProduction, sameSite: "strict", path: "/api/v1/auth" };
+  }
+
   private setRefreshCookie(res: Response, refreshTokenPlaintext: string): void {
     const auth = this.config.get("auth", { infer: true });
-    const isProduction = this.config.get("env", { infer: true }) === "production";
-    res.cookie(REFRESH_COOKIE_NAME, refreshTokenPlaintext, {
-      httpOnly: true,
-      secure: isProduction,
-      sameSite: "strict",
-      maxAge: auth.refreshTokenTtlSeconds * 1000,
-      path: "/api/v1/auth",
-    });
+    res.cookie(REFRESH_COOKIE_NAME, refreshTokenPlaintext, { ...this.refreshCookieOptions(), maxAge: auth.refreshTokenTtlSeconds * 1000 });
   }
 }

@@ -24,7 +24,7 @@ import { plainToInstance } from "class-transformer";
 import type { AiJobStatus, Prisma } from "../../../../api/generated/prisma";
 import { AGENT_REGISTRY } from "../../ai-provider/agent-registry.module";
 import { AI_PROVIDER_REGISTRY } from "../../ai-provider/ai-provider-registry.module";
-import { PrismaService } from "@myev/worker-core";
+import { assertJobWorkspaceBinding, PrismaService } from "@myev/worker-core";
 
 const KNOWLEDGE_PACK_INCLUDE = {
   knowledgeSources: true,
@@ -100,9 +100,23 @@ export class AiExecuteProcessor {
       return { aiJobPublicId: job.publicId };
     }
 
+    // Audit remediation (tenant binding): the payload only names an AiJob
+    // by public id, and everything below runs with THAT row's workspace
+    // (its Knowledge Pack, its provider spend). Prove the row belongs to
+    // the workspace this BackgroundJob was created for first — see
+    // assertJobWorkspaceBinding. Nothing is written to the row: it is
+    // not this job's to fail.
+    await assertJobWorkspaceBinding(this.prisma, context.jobId, job.workspaceId);
+
+    // Audit remediation: every status write in this handler is
+    // conditional. Before the claim below, "still in the non-terminal
+    // status that was just read" (never overwriting a result another
+    // delivery has recorded since); after it, the stricter `fence`.
+    const unclaimed: Prisma.AiJobWhereInput = { id: job.id, status: job.status };
+
     const definition = this.agentRegistry.has(job.agentName, job.agentVersion) ? this.agentRegistry.resolve(job.agentName, job.agentVersion) : undefined;
     if (!definition) {
-      await this.terminal(job.id, "FAILED", "AI_AGENT_NOT_FOUND", "No agent is registered under the given identifier/version.");
+      await this.terminal(unclaimed, job.publicId, "FAILED", "AI_AGENT_NOT_FOUND", "No agent is registered under the given identifier/version.");
       throw new PermanentProcessorError("AI_AGENT_NOT_FOUND", "No agent is registered under the given identifier/version.");
     }
 
@@ -137,7 +151,7 @@ export class AiExecuteProcessor {
       resolved = resolveAgentExecution(executionDefinition, this.providerRegistry);
     } catch (err) {
       if (err instanceof AgentExecutionResolutionError) {
-        await this.terminal(job.id, "FAILED", err.failure.code, err.failure.messageSafe);
+        await this.terminal(unclaimed, job.publicId, "FAILED", err.failure.code, err.failure.messageSafe);
         throw new PermanentProcessorError(err.failure.code, err.failure.messageSafe);
       }
       throw err;
@@ -148,9 +162,15 @@ export class AiExecuteProcessor {
     // (a concurrent redelivery racing a still-in-flight attempt) — the
     // loser observes count === 0 and treats it as an already-handled
     // no-op rather than executing a second time.
+    //
+    // Audit remediation: the claim also pins `startedAt` to a known
+    // value. RUNNING + this BackgroundJob's id + that `startedAt` is the
+    // identity of THIS execution, and every later write is fenced on it
+    // (`fence`, below).
+    let startedAt = job.startedAt ?? new Date();
     const claimed = await this.prisma.aiJob.updateMany({
       where: { id: job.id, status: "QUEUED" },
-      data: { status: "RUNNING", startedAt: job.startedAt ?? new Date(), backgroundJobId: context.jobId },
+      data: { status: "RUNNING", startedAt, backgroundJobId: context.jobId },
     });
     if (claimed.count === 0) {
       // Audit remediation: the row is no longer QUEUED. If it is RUNNING
@@ -163,9 +183,12 @@ export class AiExecuteProcessor {
       // forever. Re-claim it instead and execute again. A RUNNING row
       // owned by a DIFFERENT BackgroundJob, or an already-terminal row,
       // is still a genuine "someone else has it" no-op.
+      // The fresh `startedAt` is what takes ownership away from that
+      // earlier attempt, should its handler still be running.
+      startedAt = new Date();
       const reclaimed = await this.prisma.aiJob.updateMany({
         where: { id: job.id, status: "RUNNING", backgroundJobId: context.jobId },
-        data: { startedAt: new Date() },
+        data: { startedAt },
       });
       if (reclaimed.count === 0) {
         this.logger.info({ aiJobId: job.publicId, backgroundJobId: context.jobId }, "ai.execute.v1: AiJob already claimed by a concurrent attempt — skipping");
@@ -173,6 +196,16 @@ export class AiExecuteProcessor {
       }
       this.logger.warn({ aiJobId: job.publicId, backgroundJobId: context.jobId }, "ai.execute.v1: re-claiming an AiJob left RUNNING by an interrupted earlier attempt");
     }
+
+    // Audit remediation: the completion, re-queue and terminal writes
+    // below used to be unconditional updates by id. An attempt that had
+    // been replaced (the re-claim above — e.g. after the engine-side
+    // timeout, while its provider call was still in flight) could then
+    // finish late and overwrite its successor: a COMPLETED result
+    // replaced by a stale FAILED/TIMED_OUT, or a RUNNING retry flipped
+    // back to QUEUED. A write that no longer matches is dropped and
+    // logged, never forced.
+    const fence: Prisma.AiJobWhereInput = { id: job.id, status: "RUNNING", backgroundJobId: context.jobId, startedAt };
 
     await this.recordStep(job.id, "knowledge_pack_resolution", "RUNNING");
 
@@ -182,12 +215,12 @@ export class AiExecuteProcessor {
     });
     if (!pack) {
       await this.recordStep(job.id, "knowledge_pack_resolution", "FAILED");
-      await this.terminal(job.id, "FAILED", "AI_JOB_KNOWLEDGE_PACK_NOT_FOUND", "The referenced Knowledge Pack version no longer exists.");
+      await this.terminal(fence, job.publicId, "FAILED", "AI_JOB_KNOWLEDGE_PACK_NOT_FOUND", "The referenced Knowledge Pack version no longer exists.");
       throw new PermanentProcessorError("AI_JOB_KNOWLEDGE_PACK_NOT_FOUND", "The referenced Knowledge Pack version no longer exists.");
     }
     if (pack.status !== "ACTIVE") {
       await this.recordStep(job.id, "knowledge_pack_resolution", "FAILED");
-      await this.terminal(job.id, "FAILED", "AI_JOB_KNOWLEDGE_PACK_NOT_ACTIVE", `Knowledge Pack is "${pack.status}", not ACTIVE — an agent cannot execute against it.`);
+      await this.terminal(fence, job.publicId, "FAILED", "AI_JOB_KNOWLEDGE_PACK_NOT_ACTIVE", `Knowledge Pack is "${pack.status}", not ACTIVE — an agent cannot execute against it.`);
       throw new PermanentProcessorError("AI_JOB_KNOWLEDGE_PACK_NOT_ACTIVE", `Knowledge Pack is "${pack.status}", not ACTIVE.`);
     }
     await this.recordStep(job.id, "knowledge_pack_resolution", "COMPLETED");
@@ -245,6 +278,12 @@ export class AiExecuteProcessor {
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), definition.timeoutMs);
+    // Audit remediation: also stop the provider call when the ENGINE
+    // aborts this execution (its own timeout) — it has already given up
+    // on this attempt and may be about to start the next one.
+    const onEngineAbort = (): void => controller.abort();
+    if (context.signal?.aborted) controller.abort();
+    else context.signal?.addEventListener("abort", onEngineAbort, { once: true });
     try {
       const response = await provider.execute(aiRequest, controller.signal);
       clearTimeout(timeout);
@@ -252,8 +291,8 @@ export class AiExecuteProcessor {
       const finalOutput = this.applyPostProcessing(definition, job.publicId, response.output, inputInstance);
 
       await this.recordStep(job.id, "provider_execution", "COMPLETED");
-      await this.prisma.aiJob.update({
-        where: { id: job.id },
+      const completed = await this.prisma.aiJob.updateMany({
+        where: fence,
         data: {
           status: "COMPLETED",
           outputPayload: (typeof finalOutput === "string" ? { text: finalOutput } : finalOutput) as Prisma.InputJsonValue,
@@ -264,6 +303,10 @@ export class AiExecuteProcessor {
           completedAt: new Date(),
         },
       });
+      if (completed.count !== 1) {
+        this.logger.warn({ aiJobId: job.publicId, backgroundJobId: context.jobId, attempt: context.attempt }, "ai.execute.v1: this attempt no longer owns the AiJob — its output was discarded");
+        return { aiJobPublicId: job.publicId };
+      }
 
       this.logger.info({ aiJobId: job.publicId, backgroundJobId: context.jobId, attempt: context.attempt }, "ai.execute.v1: AiJob completed");
       return { aiJobPublicId: job.publicId };
@@ -290,10 +333,13 @@ export class AiExecuteProcessor {
         // pending — the ONLY approved AiJob states are used; no new
         // "RETRYING" status is invented.
         await this.recordStep(job.id, "provider_execution", "FAILED");
-        await this.prisma.aiJob.update({
-          where: { id: job.id },
+        const requeued = await this.prisma.aiJob.updateMany({
+          where: fence,
           data: { status: "QUEUED", errorCode: providerError.code, errorMessageSafe: providerError.messageSafe },
         });
+        if (requeued.count !== 1) {
+          this.logger.warn({ aiJobId: job.publicId, backgroundJobId: context.jobId, attempt: context.attempt }, "ai.execute.v1: this attempt no longer owns the AiJob — not re-queued");
+        }
         this.logger.warn(
           { aiJobId: job.publicId, backgroundJobId: context.jobId, attempt: context.attempt, code: providerError.code },
           "ai.execute.v1: transient provider failure — reverted to QUEUED for retry",
@@ -306,8 +352,10 @@ export class AiExecuteProcessor {
 
       const terminalStatus: AiJobStatus = providerError.code === AIProviderErrorCode.TIMEOUT ? "TIMED_OUT" : "FAILED";
       await this.recordStep(job.id, "provider_execution", terminalStatus);
-      await this.terminal(job.id, terminalStatus, providerError.code, providerError.messageSafe, resolved.generationSettings);
+      await this.terminal(fence, job.publicId, terminalStatus, providerError.code, providerError.messageSafe, resolved.generationSettings);
       throw new PermanentProcessorError(providerError.code, providerError.messageSafe);
+    } finally {
+      context.signal?.removeEventListener("abort", onEngineAbort);
     }
   };
 
@@ -332,11 +380,14 @@ export class AiExecuteProcessor {
   }
 
   /** `generationSettings` is omitted for a definition/resolution-level failure (unknown agent, unconfigured provider, missing Knowledge Pack) — no provider call was ever attempted, so there is nothing resolved to record. */
-  private async terminal(aiJobId: string, status: AiJobStatus, errorCode: string, errorMessageSafe: string, generationSettings?: GenerationDefaults): Promise<void> {
-    await this.prisma.aiJob.update({
-      where: { id: aiJobId },
+  private async terminal(where: Prisma.AiJobWhereInput, aiJobPublicId: string, status: AiJobStatus, errorCode: string, errorMessageSafe: string, generationSettings?: GenerationDefaults): Promise<void> {
+    const written = await this.prisma.aiJob.updateMany({
+      where,
       data: { status, errorCode, errorMessageSafe, completedAt: new Date(), ...(generationSettings ? { generationSettings: generationSettings as Prisma.InputJsonValue } : {}) },
     });
+    if (written.count !== 1) {
+      this.logger.warn({ aiJobId: aiJobPublicId, status, errorCode }, "ai.execute.v1: terminal write dropped — the AiJob is no longer in the state this attempt owned");
+    }
   }
 
   private async recordStep(aiJobId: string, stepName: string, stepStatus: AiJobStatus): Promise<void> {

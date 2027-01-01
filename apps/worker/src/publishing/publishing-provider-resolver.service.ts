@@ -1,4 +1,4 @@
-import { Inject, Injectable } from "@nestjs/common";
+import { Inject, Injectable, Logger } from "@nestjs/common";
 import {
   PublishingProviderRegistryValidationError,
   type PublishingChannelProvider,
@@ -28,6 +28,25 @@ export interface ResolvedPublishingChannelContext {
 }
 
 /**
+ * Audit remediation — identifies the exact stored credential a caller
+ * decrypted: the ChannelCredential row plus that encryption's own
+ * ciphertext/nonce (a fresh random nonce is drawn on every encrypt, so
+ * the pair changes on every write; no version column is needed).
+ *
+ * A refreshed token is derived from the credential that was decrypted at
+ * the START of a publish/validation, which can run for minutes. If the
+ * user reconnected the channel in the meantime, writing the refresh back
+ * unconditionally replaced their NEW credential with one descended from
+ * the old (possibly revoked) grant. `persistRefreshedCredential` therefore
+ * only writes while the stored row is still this version, and advances
+ * `current` on success so a second refresh inside the same call still
+ * matches.
+ */
+export interface DecryptedCredentialVersion {
+  current: { credentialId: string; ciphertext: string; nonce: string };
+}
+
+/**
  * Module 9 Phase 9.3 — this worker process's own chokepoint through
  * which the execution service resolves a workspace-scoped
  * PublishingChannelAccount into its configured provider, mirroring
@@ -44,6 +63,8 @@ export interface ResolvedPublishingChannelContext {
  */
 @Injectable()
 export class PublishingProviderResolverService {
+  private readonly logger = new Logger(PublishingProviderResolverService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly crypto: PublishingCredentialCryptoService,
@@ -70,7 +91,7 @@ export class PublishingProviderResolverService {
   async validateConnection(workspaceId: string, channelAccountPublicId: string): Promise<PublishingConnectionValidationResult> {
     const account = await this.prisma.publishingChannelAccount.findFirst({
       where: { workspaceId, publicId: channelAccountPublicId },
-      select: { id: true, channelType: true, credential: { select: { ciphertext: true, nonce: true, authTag: true, keyVersion: true, tokenExpiresAt: true } } },
+      select: { id: true, channelType: true, credential: { select: { id: true, ciphertext: true, nonce: true, authTag: true, keyVersion: true, tokenExpiresAt: true } } },
     });
     if (!account) throw new PublishingChannelAccountNotFoundError("Channel account not found.");
     if (!account.credential) {
@@ -95,9 +116,10 @@ export class PublishingProviderResolverService {
     // the shared callbacks shape but genuinely never called here (no
     // publish() is happening) — a no-op is correct, not a stub standing
     // in for missing behavior.
+    const decryptedVersion: DecryptedCredentialVersion = { current: { credentialId: account.credential.id, ciphertext: account.credential.ciphertext, nonce: account.credential.nonce } };
     const callbacks: PublishingExecutionCallbacks = {
       saveCheckpoint: async () => {},
-      onCredentialRefreshed: (newCredential, tokenExpiresAt) => this.persistRefreshedCredential(workspaceId, channelAccountPublicId, newCredential, tokenExpiresAt),
+      onCredentialRefreshed: (newCredential, tokenExpiresAt) => this.persistRefreshedCredential(workspaceId, channelAccountPublicId, newCredential, tokenExpiresAt, decryptedVersion),
     };
 
     return provider.validateConnection({ channelAccountId: account.id, decryptedCredential, tokenExpiresAt: account.credential.tokenExpiresAt }, callbacks);
@@ -121,14 +143,34 @@ export class PublishingProviderResolverService {
    * failure that would derail the actual publish/validate call this
    * refresh was only a side effect of.
    */
-  async persistRefreshedCredential(workspaceId: string, channelAccountPublicId: string, credential: Record<string, unknown>, tokenExpiresAt?: Date | null): Promise<void> {
+  async persistRefreshedCredential(
+    workspaceId: string,
+    channelAccountPublicId: string,
+    credential: Record<string, unknown>,
+    tokenExpiresAt: Date | null | undefined,
+    decryptedVersion: DecryptedCredentialVersion,
+  ): Promise<void> {
     const account = await this.prisma.publishingChannelAccount.findFirst({ where: { workspaceId, publicId: channelAccountPublicId }, select: { credentialId: true } });
     if (!account?.credentialId) return;
+    const expected = decryptedVersion.current;
     const encrypted = this.crypto.encrypt(credential);
-    await this.prisma.channelCredential.update({
-      where: { id: account.credentialId },
-      data: { ...encrypted, ...(tokenExpiresAt !== undefined ? { tokenExpiresAt } : {}) },
-    });
+    // Conditional on the stored row still being the version this refresh
+    // was derived from — see DecryptedCredentialVersion.
+    const written =
+      account.credentialId !== expected.credentialId
+        ? { count: 0 }
+        : await this.prisma.channelCredential.updateMany({
+            where: { id: expected.credentialId, ciphertext: expected.ciphertext, nonce: expected.nonce },
+            data: { ...encrypted, ...(tokenExpiresAt !== undefined ? { tokenExpiresAt } : {}) },
+          });
+    if (written.count !== 1) {
+      // Not an error for the call in flight: it carries on with the
+      // token it already holds in memory. The newer stored credential is
+      // simply left alone.
+      this.logger.warn(`Refreshed credential for channel account ${channelAccountPublicId} was not stored: the stored credential changed while it was in use.`);
+      return;
+    }
+    decryptedVersion.current = { credentialId: expected.credentialId, ciphertext: encrypted.ciphertext, nonce: encrypted.nonce };
   }
 
   /**
@@ -139,14 +181,18 @@ export class PublishingProviderResolverService {
    * a real execution failure the caller must classify, unlike
    * validateConnection()'s own soft `{healthy:false}` result).
    */
-  async withDecryptedCredential<T>(workspaceId: string, channelAccountPublicId: string, fn: (decryptedCredential: Record<string, unknown>) => Promise<T>): Promise<T> {
+  async withDecryptedCredential<T>(
+    workspaceId: string,
+    channelAccountPublicId: string,
+    fn: (decryptedCredential: Record<string, unknown>, decryptedVersion: DecryptedCredentialVersion) => Promise<T>,
+  ): Promise<T> {
     const account = await this.prisma.publishingChannelAccount.findFirst({
       where: { workspaceId, publicId: channelAccountPublicId },
-      select: { credential: { select: { ciphertext: true, nonce: true, authTag: true, keyVersion: true } } },
+      select: { credential: { select: { id: true, ciphertext: true, nonce: true, authTag: true, keyVersion: true } } },
     });
     if (!account?.credential) throw new PublishingChannelAccountNotFoundError("Channel account or its credential not found.");
     const decryptedCredential = this.crypto.decrypt(account.credential);
-    return fn(decryptedCredential);
+    return fn(decryptedCredential, { current: { credentialId: account.credential.id, ciphertext: account.credential.ciphertext, nonce: account.credential.nonce } });
   }
 
   private resolveProvider(channelType: PublishingChannelType): PublishingChannelProvider {

@@ -19,6 +19,30 @@ export interface AuthenticatedRequest extends Request {
 const HONOURED_SESSION_STATUSES = new Set(["ACTIVE", "ROTATED"]);
 
 /**
+ * The single "does this verified access token still belong to a live
+ * session?" check, shared by SessionGuard and by the one route that reads
+ * a session best-effort without the guard (invitation accept). True only
+ * when the token's own session is still honoured AND its user is ACTIVE,
+ * not soft-deleted, and is the user the token names.
+ *
+ * Audit remediation (re-audit): a soft-deleted user (deletedAt set, status
+ * left ACTIVE) used to pass this check until the access token expired.
+ */
+export async function isLiveSession(prisma: PrismaService, payload: AccessTokenPayload): Promise<boolean> {
+  if (typeof payload.sessionId !== "string") return false;
+  const session = await prisma.userSession
+    .findUnique({ where: { publicId: payload.sessionId }, select: { status: true, user: { select: { publicId: true, status: true, deletedAt: true } } } })
+    .catch(() => null);
+  return (
+    !!session &&
+    HONOURED_SESSION_STATUSES.has(session.status) &&
+    session.user.status === "ACTIVE" &&
+    !session.user.deletedAt &&
+    session.user.publicId === payload.sub
+  );
+}
+
+/**
  * Authenticates a request from its Bearer access token.
  *
  * Audit remediation: verifying the JWT signature alone meant a token kept
@@ -52,11 +76,7 @@ export class SessionGuard implements CanActivate {
       throw new UnauthorizedException({ code: "AUTH_TOKEN_INVALID", message: "Access token is invalid." });
     }
 
-    const session =
-      typeof payload.sessionId === "string"
-        ? await this.prisma.userSession.findUnique({ where: { publicId: payload.sessionId }, select: { status: true, user: { select: { publicId: true, status: true } } } }).catch(() => null)
-        : null;
-    if (!session || !HONOURED_SESSION_STATUSES.has(session.status) || session.user.status !== "ACTIVE" || session.user.publicId !== payload.sub) {
+    if (!(await isLiveSession(this.prisma, payload))) {
       // Same code the client already handles for a dead token; it will try
       // one refresh, which fails for a revoked family and lands on /login.
       throw new UnauthorizedException({ code: "AUTH_TOKEN_INVALID", message: "This session is no longer valid. Please sign in again." });

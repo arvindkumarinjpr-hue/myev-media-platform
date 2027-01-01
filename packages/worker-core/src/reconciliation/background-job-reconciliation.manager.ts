@@ -26,6 +26,16 @@ const RECOVERY_ERROR_CODE = "WORKER_CRASH_DETECTED";
 const RECOVERY_ERROR_MESSAGE_SAFE = "Job did not complete within its configured execution ceiling and was recovered after apparent worker failure.";
 const RECOVERY_HISTORY_REASON = "worker_crash_recovery";
 
+/**
+ * Audit remediation — how long a row may sit QUEUED, untouched, before
+ * its BullMQ job is looked for. Only has to outlast the ordinary
+ * commit -> queue.add window (milliseconds) by a wide margin; it is NOT a
+ * "job waited too long" limit — a row whose job is still pending in
+ * Redis (a backed-up queue, a retry's backoff delay) is always left
+ * alone, however old.
+ */
+export const QUEUED_ORPHAN_AFTER_MS = 300_000;
+
 function safeMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -60,6 +70,8 @@ export class BackgroundJobReconciliationManager implements OnApplicationBootstra
   // is ever set — exists solely so onApplicationShutdown can
   // force-disconnect an attempt that happens to be mid-flight.
   private inFlightRegistrationConnection?: Redis;
+  // See reconcileQueuedRows.
+  private queuedScanCursor?: { updatedAt: Date; id: string };
 
   constructor(
     private readonly config: ConfigService<WorkerCoreConfig, true>,
@@ -207,6 +219,8 @@ export class BackgroundJobReconciliationManager implements OnApplicationBootstra
         },
         "background job reconciliation tick completed",
       );
+
+      await this.reconcileQueuedRows(correlationId);
     } catch (error) {
       this.logger.error(
         {
@@ -221,6 +235,54 @@ export class BackgroundJobReconciliationManager implements OnApplicationBootstra
       // Not rethrown to BullMQ as a job failure needing retry — the next
       // tick, one interval away, is itself the retry mechanism (same
       // reasoning as SchedulerTickManager/OutboxRelayManager's own tick).
+    }
+  }
+
+  /**
+   * Audit remediation — the second, independent sweep of each tick: rows
+   * QUEUED (and untouched) for longer than QUEUED_ORPHAN_AFTER_MS are
+   * handed to BullMqWorkerManager.recoverUndeliveredQueuedJob, which
+   * re-adds the BullMQ job only when Redis holds none for the row. See
+   * that method's doc comment for the full rule and why it is race-safe.
+   *
+   * A busy system can legitimately hold more old QUEUED rows than one
+   * batch (a backed-up queue); always reading "the oldest N" would then
+   * re-check the same healthy rows every tick and never reach an orphan
+   * behind them. `queuedScanCursor` therefore walks the set in
+   * (updatedAt, id) order across ticks and wraps when it reaches the end.
+   * It is only an in-memory scan position — losing it on restart merely
+   * restarts the walk.
+   */
+  private async reconcileQueuedRows(correlationId: string): Promise<void> {
+    const batchSize = this.config.get("backgroundJobReconciliationBatchSize", { infer: true });
+    const cutoff = new Date(Date.now() - QUEUED_ORPHAN_AFTER_MS);
+    const cursor = this.queuedScanCursor;
+
+    const rows = await this.prisma.backgroundJob.findMany({
+      where: {
+        status: "QUEUED",
+        updatedAt: { lt: cutoff },
+        ...(cursor ? { OR: [{ updatedAt: { gt: cursor.updatedAt } }, { updatedAt: cursor.updatedAt, id: { gt: cursor.id } }] } : {}),
+      },
+      orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
+      take: batchSize,
+    });
+    const last = rows[rows.length - 1];
+    this.queuedScanCursor = rows.length === batchSize && last ? { updatedAt: last.updatedAt, id: last.id } : undefined;
+
+    for (const row of rows) {
+      const logFields = { jobPublicId: row.publicId, jobType: row.jobType, workspaceId: row.workspaceId, attempts: row.attempts, correlationId };
+      try {
+        const outcome = await this.bullMqWorkerManager.recoverUndeliveredQueuedJob(row);
+        if (outcome === "requeued") {
+          this.logger.warn({ ...logFields, event: "RECONCILER_QUEUED_JOB_REQUEUED" }, "QUEUED background job had no pending queue entry — re-added to its queue");
+        } else if (outcome === "dead-lettered") {
+          this.logger.error({ ...logFields, event: "RECONCILER_QUEUED_JOB_DEAD_LETTERED" }, "QUEUED background job could not be delivered after repeated re-adds — dead-lettered");
+        }
+      } catch (error) {
+        // Per-row isolation, same as the RUNNING sweep above. Never logs payload.
+        this.logger.error({ ...logFields, event: "RECONCILIATION_ROW_FAILED", err: { message: safeMessage(error) } }, "reconciliation of one QUEUED row failed");
+      }
     }
   }
 

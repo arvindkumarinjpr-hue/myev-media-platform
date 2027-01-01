@@ -3,7 +3,7 @@ import { ConfigModule, ConfigService } from "@nestjs/config";
 import { LoggerModule } from "nestjs-pino";
 import { randomUUID } from "crypto";
 import configuration from "./config/configuration";
-import { logRedactOptions } from "./config/logging";
+import { logRedactOptions, serializeRequestForLog } from "./config/logging";
 import { PrismaModule } from "./prisma/prisma.module";
 import { HealthModule } from "./health/health.module";
 import { AuditModule } from "./modules/audit/audit.module";
@@ -53,6 +53,10 @@ import type { AppConfig } from "./config/configuration";
           // structured request/response logs here, in the one central
           // logger config. See ./config/logging.ts for the contract.
           redact: logRedactOptions(),
+          // Audit remediation (re-audit): `redact` covers headers only; the
+          // logged URL/query carried OAuth `code`/`state`/`discoveryToken`
+          // values. Scrubbed by the request serializer.
+          serializers: { req: serializeRequestForLog },
         },
       }),
     }),

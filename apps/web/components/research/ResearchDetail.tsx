@@ -1,11 +1,11 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { researchApi } from "../../lib/api/research";
 import { knowledgePacksApi } from "../../lib/api/knowledge-packs";
-import { friendlyMessage } from "../../lib/errors";
 import { hasPermission } from "../../lib/permissions";
+import { usePolledResource } from "../../lib/usePolledResource";
 import { useSession } from "../../contexts/session-context";
 import type { Research } from "../../lib/types";
 import { Alert } from "../ui/Alert";
@@ -14,7 +14,8 @@ import { Card } from "../ui/Card";
 import { DescriptionList } from "../ui/DescriptionList";
 import { ExternalLink, hostnameOf } from "../ui/ExternalLink";
 import { Badge } from "../ui/Badge";
-import { LoadingState } from "../ui/Feedback";
+import { ConnectionNotice } from "../ui/ConnectionNotice";
+import { ErrorBanner, LoadingState } from "../ui/Feedback";
 import { Meter } from "../ui/Meter";
 import { ChevronRightIcon, ResearchIcon, TopicClusterIcon, TrendDownIcon, TrendFlatIcon, TrendUpIcon } from "../ui/icons";
 import { KeywordClusterView } from "../shared/KeywordClusterView";
@@ -33,35 +34,20 @@ function formatDateTime(iso: string | null): string {
 
 export function ResearchDetail({ workspaceId, researchId }: { workspaceId: string; researchId: string }) {
   const { permissions } = useSession();
-  const [research, setResearch] = useState<Research | null>(null);
   const [packName, setPackName] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    async function tick() {
-      try {
-        const r = await researchApi.get(workspaceId, researchId);
-        if (cancelled) return;
-        setResearch(r);
-        setError(null);
-        if (r.status === "QUEUED" || r.status === "RUNNING") {
-          timerRef.current = setTimeout(tick, POLL_INTERVAL_MS);
-        }
-      } catch (err) {
-        if (!cancelled) setError(friendlyMessage(err));
-      }
-    }
-
-    tick();
-
-    return () => {
-      cancelled = true;
-      if (timerRef.current) clearTimeout(timerRef.current);
-    };
-  }, [workspaceId, researchId]);
+  // Audit remediation: polled through lib/usePolledResource.ts. The old
+  // timer loop stopped at the first failed poll and replaced the whole
+  // page — results included — with an error and no way to retry.
+  const {
+    data: research,
+    error,
+    retrying,
+    refetch,
+  } = usePolledResource<Research>({
+    queryKey: ["research", workspaceId, researchId],
+    load: () => researchApi.get(workspaceId, researchId),
+    pollInterval: (r) => (r.status === "QUEUED" || r.status === "RUNNING" ? POLL_INTERVAL_MS : false),
+  });
 
   // Resolve the Knowledge Pack name from its version id (research only
   // carries the id). Best-effort — a miss just hides the field.
@@ -80,8 +66,15 @@ export function ResearchDetail({ workspaceId, researchId }: { workspaceId: strin
     };
   }, [workspaceId, kpVersionId]);
 
-  if (error) return <Alert tone="danger">{error}</Alert>;
-  if (!research) return <LoadingState label="Loading research…" />;
+  if (!research) {
+    if (error && !retrying) return <ErrorBanner message={error} onRetry={refetch} />;
+    return (
+      <>
+        <LoadingState label="Loading research…" />
+        {retrying && <ConnectionNotice hasData={false} />}
+      </>
+    );
+  }
 
   const isProcessing = research.status === "QUEUED" || research.status === "RUNNING";
   const isFailed = research.status === "FAILED" || research.status === "TIMED_OUT";
@@ -122,6 +115,16 @@ export function ResearchDetail({ workspaceId, researchId }: { workspaceId: strin
           )}
         </div>
       </header>
+
+      {retrying ? (
+        <ConnectionNotice hasData />
+      ) : (
+        error && (
+          <Alert tone="warning" role="status">
+            {error} — showing the last loaded state.
+          </Alert>
+        )
+      )}
 
       {isProcessing && <ProcessingPanel status={research.status} meta={meta} />}
 

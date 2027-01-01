@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { SocialPostDetail } from "./SocialPostDetail";
 import { SessionProvider } from "../../contexts/session-context";
@@ -360,5 +360,133 @@ describe("SocialPostDetail", () => {
     await waitFor(() => expect(screen.getByText("Version 1")).toBeInTheDocument());
     expect(screen.getByText("Current")).toBeInTheDocument();
     expect(screen.getByText("Media: None attached")).toBeInTheDocument();
+  });
+
+  describe("audit remediation — action result vs. page refresh", () => {
+    it("REGRESSION: when the action succeeds but the follow-up reload fails, it says the change was saved — not an error inviting a repeat", async () => {
+      let current = detail();
+      let gets = 0;
+      let failReload = true;
+      let submits = 0;
+      jest.spyOn(global, "fetch").mockImplementation(
+        routeFetch(
+          baseRoutes(current, {
+            "/submit-for-review": () => {
+              submits += 1;
+              current = { ...current, status: "REVIEW" };
+              return mockResponse({ data: { publicId: "sp-1", status: "REVIEW" } });
+            },
+            "/social-posts/sp-1": (init?: RequestInit) => {
+              if ((init?.method ?? "GET").toUpperCase() !== "GET") return undefined;
+              gets += 1;
+              if (gets > 1 && failReload) return mockResponse({ code: "BACKEND_UNAVAILABLE", message: "The service is unavailable." }, 502);
+              return mockResponse({ data: current });
+            },
+          }),
+        ) as unknown as typeof fetch,
+      );
+      renderDetail(["SOCIAL_VIEW", "SOCIAL_EDIT"]);
+      await userEvent.click(await screen.findByRole("button", { name: "Submit for review" }));
+
+      expect(await screen.findByText(/Your change was saved, but this page could not be refreshed/)).toBeInTheDocument();
+      expect(screen.getByText(/no need to repeat the action/)).toBeInTheDocument();
+      // Not reported as a failed action.
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.queryByText("The service is unavailable.")).not.toBeInTheDocument();
+      expect(submits).toBe(1);
+
+      failReload = false;
+      await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => expect(screen.getByText("In review")).toBeInTheDocument());
+      expect(screen.queryByText(/could not be refreshed/)).not.toBeInTheDocument();
+      expect(submits).toBe(1);
+    });
+
+    it("a failed action is still reported as an error", async () => {
+      const current = detail();
+      jest.spyOn(global, "fetch").mockImplementation(
+        routeFetch(
+          baseRoutes(current, {
+            "/submit-for-review": () => mockResponse({ code: "SOCIAL_NOT_READY", message: "This post is not ready for review." }, 409),
+          }),
+        ) as unknown as typeof fetch,
+      );
+      renderDetail(["SOCIAL_VIEW", "SOCIAL_EDIT"]);
+      await userEvent.click(await screen.findByRole("button", { name: "Submit for review" }));
+
+      expect(await screen.findByText("This post is not ready for review.")).toBeInTheDocument();
+      expect(screen.queryByText(/Your change was saved/)).not.toBeInTheDocument();
+    });
+
+    it("a failed save keeps the editor open with the user's text", async () => {
+      const current = detail();
+      jest.spyOn(global, "fetch").mockImplementation(
+        routeFetch(
+          baseRoutes(current, {
+            "/social-posts/sp-1": (init?: RequestInit) => {
+              const method = (init?.method ?? "GET").toUpperCase();
+              if (method === "GET") return mockResponse({ data: current });
+              if (method === "PATCH") return mockResponse({ code: "VALIDATION_ERROR", message: "Caption is too long." }, 400);
+              return undefined;
+            },
+          }),
+        ) as unknown as typeof fetch,
+      );
+      renderDetail(["SOCIAL_VIEW", "SOCIAL_EDIT"]);
+      await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+      const captionBox = screen.getByLabelText("Caption");
+      await userEvent.clear(captionBox);
+      await userEvent.type(captionBox, "My careful rewrite");
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+      expect(await screen.findByText("Caption is too long.")).toBeInTheDocument();
+      expect(screen.getByLabelText("Caption")).toHaveValue("My careful rewrite");
+    });
+  });
+
+  describe("audit remediation — one action at a time", () => {
+    it("REGRESSION: while Approve is in flight, Reject is disabled and cannot be sent", async () => {
+      let current = detail({ status: "REVIEW" });
+      let release!: (response: Response) => void;
+      const approveCall = new Promise<Response>((resolve) => (release = resolve));
+      let rejects = 0;
+      let approves = 0;
+      jest.spyOn(global, "fetch").mockImplementation(
+        routeFetch(
+          baseRoutes(current, {
+            "/approve": () => {
+              approves += 1;
+              return approveCall;
+            },
+            "/reject": () => {
+              rejects += 1;
+              return mockResponse({ data: { publicId: "sp-1", status: "DRAFT" } });
+            },
+            "/social-posts/sp-1": (init?: RequestInit) => ((init?.method ?? "GET").toUpperCase() === "GET" ? mockResponse({ data: current }) : undefined),
+          }),
+        ) as unknown as typeof fetch,
+      );
+      renderDetail(["SOCIAL_VIEW", "SOCIAL_APPROVE"]);
+      await userEvent.type(await screen.findByLabelText(/Comment/), "Not on brand");
+      const approve = screen.getByRole("button", { name: "Approve" });
+      const reject = screen.getByRole("button", { name: "Reject" });
+      expect(reject).toBeEnabled();
+
+      await userEvent.click(approve);
+      expect(approve).toHaveAttribute("aria-busy", "true");
+      expect(reject).toBeDisabled();
+
+      await userEvent.click(reject);
+      await userEvent.click(approve);
+      expect(rejects).toBe(0);
+      expect(approves).toBe(1);
+
+      current = { ...current, status: "APPROVED" };
+      await act(async () => {
+        release(mockResponse({ data: { publicId: "sp-1", status: "APPROVED" } }));
+        await approveCall;
+      });
+      await waitFor(() => expect(screen.getByText("Approved", { selector: "strong" })).toBeInTheDocument());
+    });
   });
 });

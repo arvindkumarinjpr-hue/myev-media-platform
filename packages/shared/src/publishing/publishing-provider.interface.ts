@@ -80,6 +80,19 @@ export interface PublishingExecutionCallbacks {
   saveCheckpoint(detail: Record<string, unknown>): Promise<void>;
 
   /**
+   * Audit remediation — supersedes every checkpoint saved so far for the
+   * CURRENT target, so the next attempt receives no `priorCheckpoint` and
+   * starts fresh. A provider calls this ONLY when it knows, definitively,
+   * that the non-idempotent external call its latest checkpoint guards
+   * did NOT take effect (the platform answered with an explicit
+   * rejection). It must never be called when the outcome is unknown
+   * (timeout, network error, 5xx) — that case must keep the checkpoint so
+   * the next attempt refuses to repeat the call. Optional: a caller that
+   * persists no checkpoints (a read-only connection check) omits it.
+   */
+  clearCheckpoint?(): Promise<void>;
+
+  /**
    * Reports that the provider obtained NEW credential material during
    * this call (e.g. a refreshed OAuth access token) that must replace
    * what is currently stored for this channel account. The CALLER is

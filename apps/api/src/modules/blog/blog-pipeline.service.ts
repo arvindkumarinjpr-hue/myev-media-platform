@@ -713,7 +713,16 @@ export class BlogPipelineService {
   async runScoring(workspaceId: string, actor: BlogActor, itemPublicId: string, ctx: RequestContext): Promise<void> {
     // Gate check under the lock first, then score (ContentScoringService
     // runs its own transaction), then record the summary under the lock.
-    await this.prisma.$transaction(async (tx) => {
+    //
+    // Audit remediation (re-audit): the scoring call runs OUTSIDE the lock,
+    // and the final write used to record "passed" without looking at the
+    // item again. Anything that changed the article in between (a stage
+    // regenerated, a new draft/SEO version, a submit for review) left a
+    // passing score attached to a body that was never scored — and the
+    // score is a hard review gate. The version checked here is captured
+    // under the lock and must still be the current one when the result is
+    // written; otherwise the result is discarded.
+    const scoredVersionId = await this.prisma.$transaction(async (tx) => {
       const { item, state } = await this.loadLockedPipeline(tx, workspaceId, itemPublicId);
       this.assertEditable(item);
       const { state: reconciled } = await this.finalizeStages(tx, item, state);
@@ -721,12 +730,21 @@ export class BlogPipelineService {
         throw new UnprocessableEntityException({ code: BLOG_ERRORS.BLOG_QA_NOT_COMPLETE, message: "QA must complete before scoring." });
       }
       await tx.contentItem.update({ where: { id: item.id }, data: { metadata: writePipelineState(item.metadata, reconciled) as Prisma.InputJsonValue } });
+      // Re-read rather than trust the locked row: finalizeStages may itself
+      // have just persisted a new version.
+      return (await tx.contentItem.findUniqueOrThrow({ where: { id: item.id }, select: { currentVersionId: true } })).currentVersionId;
     });
 
     const run = await this.scoring.score(workspaceId, itemPublicId, { internalId: actor.userInternalId });
 
     await this.prisma.$transaction(async (tx) => {
       const { item, state } = await this.loadLockedPipeline(tx, workspaceId, itemPublicId);
+      if (!EDITABLE_STATUSES.includes(item.status) || item.currentVersionId !== scoredVersionId || state.qa.status !== "COMPLETED") {
+        throw new ConflictException({
+          code: BLOG_ERRORS.BLOG_SCORING_STALE,
+          message: "The article changed while it was being scored, so this score was discarded. Run scoring again.",
+        });
+      }
       state.scoring = {
         status: "COMPLETED",
         contentScorePublicId: run.contentScorePublicId,

@@ -61,6 +61,18 @@ export class RemotionRenderEngine implements RenderEngine {
     const bundler: typeof RemotionBundler = await import("@remotion/bundler");
     const renderer: typeof RemotionRenderer = await import("@remotion/renderer");
 
+    // Audit remediation: `context.signal` used to be ignored here, so a
+    // render that hit its time limit kept Chrome and FFmpeg running (for
+    // up to the rest of a 45-minute render) after the job had already
+    // been reported timed out — and beside the retry that replaced it.
+    // Remotion's own cancel signal stops the browser/FFmpeg work;
+    // the phases that cannot be cancelled mid-way are checked between.
+    const signal = context.signal;
+    const throwIfAborted = (): void => {
+      if (signal?.aborted) throw new Error("render aborted");
+    };
+    throwIfAborted();
+
     if (!this.browserEnsured) {
       await renderer.ensureBrowser(this.chromiumPath ? { browserExecutable: this.chromiumPath } : undefined);
       this.browserEnsured = true;
@@ -82,26 +94,40 @@ export class RemotionRenderEngine implements RenderEngine {
       throw new Error(`RENDER_ENGINE=remotion: composition entry not found at "${entry}" (set REMOTION_ENTRY or ship the composition sources)`);
     });
 
+    throwIfAborted();
     const serveUrl = await bundler.bundle({ entryPoint: entry, publicDir, onProgress: () => undefined });
 
+    throwIfAborted();
     const inputProps = { render: input, assetFiles };
     const composition = await renderer.selectComposition({ serveUrl, id: COMPOSITION_ID, inputProps });
 
+    throwIfAborted();
     const outPath = join(context.workDir, "out.mp4");
-    await renderer.renderMedia({
-      composition,
-      serveUrl,
-      codec: "h264",
-      audioCodec: "aac",
-      crf: profile.crf,
-      outputLocation: outPath,
-      inputProps,
-      concurrency: 1,
-      chromiumOptions: { gl: "swangle" },
-      ...(this.chromiumPath ? { browserExecutable: this.chromiumPath } : {}),
-      onProgress: () => undefined,
-      logLevel: "error",
-    });
+    const { cancelSignal, cancel } = renderer.makeCancelSignal();
+    const onAbort = (): void => cancel();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      await renderer.renderMedia({
+        composition,
+        serveUrl,
+        codec: "h264",
+        audioCodec: "aac",
+        crf: profile.crf,
+        outputLocation: outPath,
+        inputProps,
+        concurrency: 1,
+        chromiumOptions: { gl: "swangle" },
+        ...(this.chromiumPath ? { browserExecutable: this.chromiumPath } : {}),
+        onProgress: () => undefined,
+        logLevel: "error",
+        cancelSignal,
+      });
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+    // A cancel that lands as the render finishes must not be reported as
+    // a finished render.
+    throwIfAborted();
 
     const videoBytes = await fs.readFile(outPath);
     this.logger.log(`remotion render complete (${videoBytes.length} bytes, ${input.width}x${input.height}, ${input.expectedDurationMs}ms, profile ${profile.id})`);

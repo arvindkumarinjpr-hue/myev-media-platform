@@ -286,6 +286,49 @@ describe("Auth (e2e)", () => {
       await request(app.getHttpServer()).post("/api/v1/auth/logout").expect(200);
     });
 
+    it("logout clears the refresh cookie on the same path it was set with", async () => {
+      const { email, password } = await createActiveUser("logout-cookie-path");
+      const login = await request(app.getHttpServer()).post("/api/v1/auth/login").send({ email, password }).expect(200);
+      const setOnLogin = (login.get("Set-Cookie") ?? []).find((c) => c.startsWith("refresh_token="))!;
+      expect(setOnLogin).toContain("Path=/api/v1/auth");
+
+      const logout = await request(app.getHttpServer()).post("/api/v1/auth/logout").set("Cookie", extractRefreshCookie(login)).expect(200);
+      const cleared = (logout.get("Set-Cookie") ?? []).find((c) => c.startsWith("refresh_token="));
+      expect(cleared).toBeDefined();
+      expect(cleared).toContain("refresh_token=;");
+      expect(cleared).toContain("Path=/api/v1/auth");
+      expect(cleared).toContain("Expires=Thu, 01 Jan 1970");
+    });
+
+    it("refresh is refused for a user disabled after login, and the whole session family is revoked", async () => {
+      const { user, email, password } = await createActiveUser("refresh-disabled");
+      const login = await request(app.getHttpServer()).post("/api/v1/auth/login").send({ email, password }).expect(200);
+      const cookie = extractRefreshCookie(login);
+      await prisma.user.update({ where: { id: user.id }, data: { status: "DISABLED" } });
+
+      const refused = await request(app.getHttpServer()).post("/api/v1/auth/refresh").set("Cookie", cookie).expect(401);
+      expect(refused.body.code).toBe("AUTH_TOKEN_INVALID");
+      expect(refused.body.data?.access_token).toBeUndefined();
+      const sessions = await prisma.userSession.findMany({ where: { userId: user.id }, select: { status: true } });
+      expect(sessions.length).toBe(1);
+      expect(sessions.every((session) => session.status === "REVOKED")).toBe(true);
+
+      // Re-enabling the account does not resurrect the revoked family.
+      await prisma.user.update({ where: { id: user.id }, data: { status: "ACTIVE" } });
+      await request(app.getHttpServer()).post("/api/v1/auth/refresh").set("Cookie", cookie).expect(401);
+    });
+
+    it("a soft-deleted user's access token and refresh token both stop working", async () => {
+      const { user, email, password } = await createActiveUser("soft-deleted");
+      const login = await request(app.getHttpServer()).post("/api/v1/auth/login").send({ email, password }).expect(200);
+      await me(login.body.data.access_token as string).expect(200);
+      await prisma.user.update({ where: { id: user.id }, data: { deletedAt: new Date() } });
+
+      const rejected = await me(login.body.data.access_token as string).expect(401);
+      expect(rejected.body.code).toBe("AUTH_TOKEN_INVALID");
+      await request(app.getHttpServer()).post("/api/v1/auth/refresh").set("Cookie", extractRefreshCookie(login)).expect(401);
+    });
+
     it("a disabled user's still-unexpired access token is rejected", async () => {
       const { email, password } = await createActiveUser("revoke-disabled");
       const login = await request(app.getHttpServer()).post("/api/v1/auth/login").send({ email, password }).expect(200);
@@ -647,6 +690,23 @@ describe("Auth (e2e)", () => {
         .send({ email, password: "Brand-New-Password-777" })
         .expect(200);
       expect(reLogin.body.data.access_token).toEqual(expect.any(String));
+    });
+
+    it("limits attempts per user: the sixth attempt inside the window is 429, whatever the password", async () => {
+      const { email, password } = await createActiveUser("change-pw-rate-limit");
+      const login = await request(app.getHttpServer()).post("/api/v1/auth/login").send({ email, password }).expect(200);
+      const attempt = () =>
+        request(app.getHttpServer())
+          .post("/api/v1/auth/change-password")
+          .set("Authorization", `Bearer ${login.body.data.access_token}`)
+          .send({ currentPassword: "Definitely-Wrong-Guess-1", newPassword: "Another-Valid-Password-9" });
+
+      for (let i = 0; i < 5; i += 1) {
+        await attempt().expect(401);
+      }
+      const limited = await attempt();
+      expect(limited.status).toBe(429);
+      expect(limited.body.code).toBe("RATE_LIMITED");
     });
 
     it("revokes other sessions but keeps the acting session usable", async () => {

@@ -256,7 +256,10 @@ export default (): AppConfig => ({
     useSsl: process.env.STORAGE_USE_SSL === "true",
     accessKey: process.env.STORAGE_ACCESS_KEY ?? "",
     secretKey: process.env.STORAGE_SECRET_KEY ?? "",
-    bucket: process.env.STORAGE_BUCKET ?? "myev-media-dev",
+    // Audit remediation (re-audit): was "myev-media-dev" while both
+    // workers default to "myev-media" — with STORAGE_BUCKET unset the API
+    // wrote objects to a bucket the workers never read.
+    bucket: process.env.STORAGE_BUCKET ?? "myev-media",
     publicEndpoint: process.env.STORAGE_PUBLIC_ENDPOINT || undefined,
   },
   smtp: {

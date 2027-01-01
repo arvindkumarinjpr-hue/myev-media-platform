@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, GoneException, Inject, Injectable, UnauthorizedException } from "@nestjs/common";
+import { BadRequestException, ForbiddenException, GoneException, Inject, Injectable, Logger, UnauthorizedException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { JwtService } from "@nestjs/jwt";
 import type { Prisma, RevokedReason, User, UserSession } from "../../../generated/prisma";
@@ -54,6 +54,7 @@ export class AuthService {
    * Computed once at startup, not per-request.
    */
   private dummyHash: string | null = null;
+  private readonly logger = new Logger(AuthService.name);
 
   constructor(
     private readonly prisma: PrismaService,
@@ -249,11 +250,22 @@ export class AuthService {
       });
 
       const resetUrl = `${this.config.get("appUrl", { infer: true })}/reset-password?token=${plaintext}`;
-      await this.emailProvider.send(user.email, "PASSWORD_RESET", {
-        recipientName: user.fullName,
-        resetUrl,
-        expiresInMinutes: Math.round(auth.resetTokenTtlSeconds / 60),
-      });
+      // Audit remediation (re-audit): deliberately NOT awaited. The SMTP
+      // round-trip happened only for a real, active account, so the
+      // response time told a caller whether an email address exists (and
+      // an SMTP failure surfaced as a 500 only for real accounts). The
+      // token is already committed above; delivery now runs in the
+      // background and its failure is logged, never thrown — the response
+      // is the same generic message either way.
+      void this.emailProvider
+        .send(user.email, "PASSWORD_RESET", {
+          recipientName: user.fullName,
+          resetUrl,
+          expiresInMinutes: Math.round(auth.resetTokenTtlSeconds / 60),
+        })
+        .catch((error: unknown) => {
+          this.logger.error({ alertSeverity: "HIGH", event: "PASSWORD_RESET_EMAIL_FAILED", userPublicId: user.publicId, err: error instanceof Error ? error.message : String(error) });
+        });
     }
   }
 
@@ -412,10 +424,21 @@ export class AuthService {
       return { kind: "expired" };
     }
 
+    // Audit remediation (re-audit): rotation used to mint fresh tokens
+    // without looking at the account, so a user disabled (or soft-deleted)
+    // after logging in kept a refresh token that renewed itself for the
+    // whole family lifetime. Checked BEFORE anything is rotated; the whole
+    // family is revoked so no sibling token survives either. Returned as an
+    // outcome, not thrown, so the revocation commits (see refresh()).
+    const user = await tx.user.findUnique({ where: { id: session.userId } });
+    if (!user || user.status !== "ACTIVE" || user.deletedAt !== null) {
+      await this.sessionsService.revokeFamilyWithinTransaction(tx, session.familyId, "ADMIN_LOCK");
+      return { kind: "invalid" };
+    }
+
     await this.sessionsService.markRotated(tx, session.id);
     const { session: newSession, refreshTokenPlaintext } = await this.sessionsService.rotateWithinTransaction(tx, session, context);
 
-    const user = await tx.user.findUniqueOrThrow({ where: { id: session.userId } });
     const accessToken = this.signAccessToken(user, newSession);
 
     await this.audit.recordWithinTransaction(tx, {

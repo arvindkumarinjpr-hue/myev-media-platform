@@ -8,7 +8,7 @@ import type {
   PublishingPublishInput,
   PublishingPublishResult,
 } from "../publishing-provider.interface";
-import { classifyMetaGraphFailure, MetaGraphClient, type MetaGraphClientOptions } from "./meta-graph-client";
+import { classifyMetaGraphFailure, isDefiniteMetaGraphRejection, MetaGraphClient, type MetaGraphClientOptions } from "./meta-graph-client";
 import { parseMetaCredential, type MetaCredentialPayload } from "./meta-credential";
 
 const DEFAULT_CHUNK_SIZE_BYTES = 8 * 1024 * 1024; // 8 MiB — same conservative default as YouTubeChannelProvider, for the identical memory-safety reason (Part K/N).
@@ -36,6 +36,16 @@ export interface FacebookChannelProviderOptions extends MetaGraphClientOptions {
  * "never risk a duplicate, at the cost of full automatic self-healing"
  * design — not a stand-in for a real reconciliation mechanism that
  * doesn't exist (see the Phase 9.6 completion report's own Part 21).
+ *
+ * Audit remediation — the one exception: when Facebook answers that call
+ * with a DEFINITE rejection (`isDefiniteMetaGraphRejection`: a 4xx with
+ * Meta's own structured error body), the post was certainly not created,
+ * so the marker is cleared (`callbacks.clearCheckpoint`) and an ordinary
+ * retry may proceed. Without this every rejected post — an expired token,
+ * a rate limit, an invalid caption — was parked behind manual
+ * reconciliation for a post that provably never existed. A timeout,
+ * network error, 5xx or unreadable answer still leaves the marker in
+ * place.
  */
 interface FacebookUploadCheckpoint {
   phase: "UPLOAD_SESSION" | "PAGE_POST_ATTEMPTED";
@@ -67,6 +77,20 @@ interface FacebookSocialPostCheckpoint {
 
 export function isFacebookSocialPostCheckpoint(value: unknown): value is FacebookSocialPostCheckpoint {
   return isRecord(value) && value.phase === "SOCIAL_POST_ATTEMPTED";
+}
+
+/**
+ * Audit remediation — the ONE guard a caller validating a persisted
+ * Facebook checkpoint must use: either shape this provider saves is a
+ * valid Facebook checkpoint. The execution service used to validate with
+ * `isFacebookUploadCheckpoint` alone, so a SOCIAL_POST_ATTEMPTED marker
+ * was treated as corrupt and the retry died with
+ * PUBLISHING_CHECKPOINT_UNRECOVERABLE (no reconciliation action exists
+ * for that code) instead of reaching this provider's own
+ * FACEBOOK_PUBLISH_OUTCOME_UNKNOWN path.
+ */
+export function isFacebookCheckpoint(value: unknown): boolean {
+  return isFacebookUploadCheckpoint(value) || isFacebookSocialPostCheckpoint(value);
 }
 
 /**
@@ -184,7 +208,23 @@ export class FacebookChannelProvider implements PublishingChannelProvider {
     // the call landing on Facebook's servers still blocks a blind retry.
     await callbacks.saveCheckpoint({ phase: "PAGE_POST_ATTEMPTED", uploadSessionId } satisfies FacebookUploadCheckpoint);
 
-    return this.createPageVideoPost(credential, fileHandle, caption);
+    return this.createPageVideoPost(credential, fileHandle, caption, callbacks);
+  }
+
+  /**
+   * Audit remediation — see FacebookUploadCheckpoint's own doc comment.
+   * Clears the "attempted" marker only on a definite rejection. A failure
+   * to clear is swallowed on purpose: the marker then simply stays, which
+   * is the conservative outcome (the next attempt refuses to re-post and
+   * asks for manual reconciliation) — never the unsafe one.
+   */
+  private async clearAttemptMarkerIfDefinitelyRejected(status: number, json: unknown, callbacks?: PublishingExecutionCallbacks): Promise<void> {
+    if (!isDefiniteMetaGraphRejection(status, json)) return;
+    try {
+      await callbacks?.clearCheckpoint?.();
+    } catch {
+      // Intentionally ignored — see doc comment.
+    }
   }
 
   /**
@@ -241,6 +281,7 @@ export class FacebookChannelProvider implements PublishingChannelProvider {
 
     const { status, json } = await this.client.graphRequest("POST", `/${credential.pageId}/feed`, credential.accessToken, { message: caption ?? "" });
     if (status < 200 || status >= 300 || !isRecord(json) || typeof json.id !== "string") {
+      await this.clearAttemptMarkerIfDefinitelyRejected(status, json, callbacks);
       throw classifyMetaGraphFailure(status, json, "feed post create");
     }
     // No externalUrl — Meta's own feed-post response documents no stable
@@ -284,12 +325,13 @@ export class FacebookChannelProvider implements PublishingChannelProvider {
     return fileHandle;
   }
 
-  private async createPageVideoPost(credential: MetaCredentialPayload, fileHandle: string, caption?: string): Promise<PublishingPublishResult> {
+  private async createPageVideoPost(credential: MetaCredentialPayload, fileHandle: string, caption: string | undefined, callbacks: PublishingExecutionCallbacks): Promise<PublishingPublishResult> {
     const { status, json } = await this.client.graphRequest("POST", `/${credential.pageId}/videos`, credential.accessToken, {
       fbuploader_video_file_chunk: fileHandle,
       ...(caption ? { description: caption } : {}),
     });
     if (status < 200 || status >= 300 || !isRecord(json) || typeof json.id !== "string") {
+      await this.clearAttemptMarkerIfDefinitelyRejected(status, json, callbacks);
       throw classifyMetaGraphFailure(status, json, "page video post create");
     }
     // No externalUrl (Part Z research finding): the Video Graph object has

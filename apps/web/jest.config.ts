@@ -19,6 +19,10 @@ const config = {
   // package.json ("Haste module naming collision: @myev/web"). This
   // excludes the build output from that scan entirely.
   modulePathIgnorePatterns: ["<rootDir>/.next/"],
+  // The suite runs alongside five other packages' suites under turbo; on
+  // a loaded machine the interaction-heavy component tests have exceeded
+  // Jest's 5 s default while passing comfortably when run alone.
+  testTimeout: 15000,
 };
 
 export default createJestConfig(config);

@@ -212,6 +212,49 @@ describe("Schedules (e2e)", () => {
         .expect(400);
     });
 
+    it("refuses internal execute/dispatch job types — only allowlisted types are schedulable through the API", async () => {
+      for (const [jobType, payload] of [
+        ["publishing.execute.v1", { workspacePublicId: workspace.publicId, publicationTargetPublicId: randomUUID() }],
+        ["ai.execute.v1", {}],
+        ["media.video-render.v1", {}],
+      ] as const) {
+        const res = await request(ctx.app.getHttpServer())
+          .post(workspacePath())
+          .set("Authorization", `Bearer ${ownerAccessToken}`)
+          .set("X-Workspace-Id", workspace.publicId)
+          .send({ jobType, payload, cronExpression: "0 9 * * *" });
+        expect(res.status).toBe(403);
+        expect(res.body.code).toBe("JOB_TYPE_NOT_SCHEDULABLE");
+      }
+      expect(await ctx.prisma.scheduledJob.count({ where: { workspaceId: workspaceInternalId, jobType: { not: "system.ping.v1" } } })).toBe(0);
+    });
+
+    it("an internally-created schedule of a non-allowlisted type keeps its payload: PATCH payload is refused, a cron-only PATCH still works", async () => {
+      // Created disabled so no scheduler tick can ever dispatch this fixture.
+      const originalPayload = { workspacePublicId: workspace.publicId, publicationTargetPublicId: randomUUID() };
+      const internal = await ctx.prisma.scheduledJob.create({
+        data: { workspaceId: workspaceInternalId, jobType: "publishing.execute.v1", payloadMetadata: originalPayload, cronExpression: "0 9 * * *", timezone: "UTC", nextRunAt: new Date(Date.now() + 3_600_000), enabled: false },
+      });
+
+      const refused = await request(ctx.app.getHttpServer())
+        .patch(workspacePath(`/${internal.publicId}`))
+        .set("Authorization", `Bearer ${ownerAccessToken}`)
+        .set("X-Workspace-Id", workspace.publicId)
+        .send({ version: internal.version, payload: { workspacePublicId: workspace.publicId, publicationTargetPublicId: randomUUID() } });
+      expect(refused.status).toBe(403);
+      expect(refused.body.code).toBe("JOB_TYPE_NOT_SCHEDULABLE");
+      const after = await ctx.prisma.scheduledJob.findUniqueOrThrow({ where: { id: internal.id } });
+      expect(after.payloadMetadata).toEqual(originalPayload);
+      expect(after.version).toBe(internal.version);
+
+      await request(ctx.app.getHttpServer())
+        .patch(workspacePath(`/${internal.publicId}`))
+        .set("Authorization", `Bearer ${ownerAccessToken}`)
+        .set("X-Workspace-Id", workspace.publicId)
+        .send({ version: internal.version, cronExpression: "0 10 * * *" })
+        .expect(200);
+    });
+
     it("a role without SYSTEM_SCHEDULES_MANAGE gets 403 attempting to create", async () => {
       const writer = await createActiveUserAndLogin(ctx, "sched-writer");
       await addActiveMemberWithRole(ctx, workspaceInternalId, writer.userId, "Content Writer");

@@ -1,6 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import { InjectPinoLogger, PinoLogger } from "nestjs-pino";
-import { PermanentProcessorError, type ProcessorContext, type ProcessorHandler, type PublishingDispatchV1Payload, type PublishingDispatchV1Result } from "@myev/shared";
+import { type ProcessorContext, type ProcessorHandler, type PublishingDispatchV1Payload, type PublishingDispatchV1Result } from "@myev/shared";
 import { PublishingDispatchService } from "../../publishing/publishing-dispatch.service";
 
 /**
@@ -9,10 +9,14 @@ import { PublishingDispatchService } from "../../publishing/publishing-dispatch.
  * ScheduledJob occurrence dispatches as (via SchedulerTickManager,
  * unmodified). Its only job: transition the target SCHEDULED -> QUEUED
  * and enqueue its `publishing.execute.v1` execution job — never calls a
- * provider itself (Part S). Non-retryable by manifest design (a failure
- * here almost always means the target is already in an illegal state,
- * which retrying would never fix) — any thrown error is therefore always
- * a PermanentProcessorError.
+ * provider itself (Part S).
+ *
+ * Audit remediation: retryable. The dispatch service treats every
+ * illegal/terminal target state as a safe no-op and never throws for
+ * one, so an error reaching this handler is a transient Postgres/Redis
+ * fault. It used to be rethrown as a PermanentProcessorError, which
+ * turned one blip into a target stuck SCHEDULED until the schedule's
+ * next (yearly) occurrence. A plain Error now lets the engine retry it.
  *
  * This IS the system-actor execution path (Part T/J): no human
  * permission re-check happens here — authorization was already validated
@@ -38,7 +42,7 @@ export class PublishingDispatchProcessor {
       // curated string only; the real error is still logged (structured,
       // operational) for diagnosis.
       this.logger.error({ err, publicationTargetPublicId: payload.publicationTargetPublicId }, "publishing.dispatch.v1 failed");
-      throw new PermanentProcessorError("PUBLISHING_DISPATCH_FAILED", "Failed to dispatch publication target.");
+      throw new Error("Failed to dispatch publication target.");
     }
   };
 }

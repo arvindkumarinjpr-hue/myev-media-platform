@@ -36,15 +36,25 @@ async function importGoogleGenAI(): Promise<typeof import("@google/genai")> {
 export async function buildProductionProviders(ai: WorkerConfig["ai"]): Promise<AIProvider[]> {
   const providers: AIProvider[] = [];
 
+  // Audit remediation: `maxRetries: 0` on both SDK clients. Each SDK
+  // retries a failed request twice by default, silently, INSIDE one
+  // `provider.execute()` call. That sat underneath this platform's own
+  // retry engine (ai.execute.v1's retry policy, driven by
+  // BullMqWorkerManager): one logical attempt could become three billed
+  // provider calls, its wall-clock time could run past the agent's
+  // timeout budget, and a rate-limit was hammered instead of backed off
+  // by the job's own 30s+ backoff. Retrying is the job engine's decision
+  // alone; a failed call now surfaces immediately and is classified
+  // retryable/permanent by the provider adapter as before.
   if (ai.openai.apiKey) {
-    providers.push(new OpenAIProvider(new OpenAI({ apiKey: ai.openai.apiKey }), { provider: "openai", model: ai.openai.model, defaults: {} }));
+    providers.push(new OpenAIProvider(new OpenAI({ apiKey: ai.openai.apiKey, maxRetries: 0 }), { provider: "openai", model: ai.openai.model, defaults: {} }));
     logger.log(`OpenAI provider configured (model: ${ai.openai.model})`);
   } else {
     logger.warn("OpenAI provider not configured — OPENAI_API_KEY is not set");
   }
 
   if (ai.anthropic.apiKey) {
-    providers.push(new AnthropicProvider(new Anthropic({ apiKey: ai.anthropic.apiKey }), { provider: "anthropic", model: ai.anthropic.model, defaults: {} }));
+    providers.push(new AnthropicProvider(new Anthropic({ apiKey: ai.anthropic.apiKey, maxRetries: 0 }), { provider: "anthropic", model: ai.anthropic.model, defaults: {} }));
     logger.log(`Anthropic provider configured (model: ${ai.anthropic.model})`);
   } else {
     logger.warn("Anthropic provider not configured — ANTHROPIC_API_KEY is not set");
