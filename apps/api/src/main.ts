@@ -9,6 +9,14 @@ import { AppModule } from "./app.module";
 import type { AppConfig } from "./config/configuration";
 import { SHUTDOWN_TRACKER } from "./shutdown/shutdown.module";
 
+function parseTrustProxy(raw: string | undefined): string | number | boolean {
+  const value = raw?.trim();
+  if (!value) return "loopback, linklocal, uniquelocal";
+  if (value === "true") return true;
+  if (value === "false") return false;
+  return /^\d+$/.test(value) ? Number(value) : value;
+}
+
 async function bootstrap(): Promise<void> {
   const shutdownSignals: NodeJS.Signals[] = ["SIGTERM", "SIGINT"];
   let shuttingDown = false;
@@ -94,6 +102,14 @@ async function bootstrap(): Promise<void> {
 
   const resolvedApp = await NestFactory.create(AppModule, { bufferLogs: true });
   resolvedApp.useLogger(resolvedApp.get(Logger));
+  // Audit remediation: behind the web app's server-side proxy (and any
+  // reverse proxy in front of it) every request arrived with the PROXY's
+  // address as `req.ip`, so all users shared one login rate-limit bucket.
+  // Trust X-Forwarded-For only from peers on loopback / private networks
+  // (the docker network, a same-host reverse proxy) by default — a client
+  // connecting from a public address can never spoof its own IP. Override
+  // with TRUST_PROXY (an Express "trust proxy" value) for other topologies.
+  (resolvedApp as unknown as { set(key: string, value: unknown): void }).set("trust proxy", parseTrustProxy(process.env.TRUST_PROXY));
   resolvedApp.use(cookieParser());
   resolvedApp.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
   app = resolvedApp;

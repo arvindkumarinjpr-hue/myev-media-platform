@@ -70,15 +70,30 @@ export class MembersService {
       });
     }
 
-    if (dto.status) {
-      await this.prisma.workspaceMember.update({ where: { id: member.id }, data: { status: dto.status } });
+    if (dto.status && dto.status !== member.status) {
+      // Audit remediation: this route only toggles ACTIVE <-> SUSPENDED.
+      // It used to write the requested status unconditionally, so a PATCH
+      // could silently re-activate a REMOVED member (bypassing the
+      // invitation flow) or activate one still PENDING_ACTIVATION — and it
+      // recorded every change, re-activations included, as "SUSPENDED".
+      if (member.status !== "ACTIVE" && member.status !== "SUSPENDED") {
+        throw new ConflictException({
+          code: "MEMBER_STATUS_NOT_CHANGEABLE",
+          message: `A member whose status is ${member.status} cannot be suspended or re-activated here. Invite them again instead.`,
+        });
+      }
+      const changed = await this.prisma.workspaceMember.updateMany({ where: { id: member.id, status: member.status }, data: { status: dto.status } });
+      if (changed.count !== 1) {
+        throw new ConflictException({ code: "MEMBER_STATUS_NOT_CHANGEABLE", message: "This member was changed by another request. Reload and try again." });
+      }
       await this.audit.record({
-        action: "WORKSPACE_MEMBER_SUSPENDED",
+        action: dto.status === "SUSPENDED" ? "WORKSPACE_MEMBER_SUSPENDED" : "WORKSPACE_MEMBER_ACTIVATED",
         actorUserId: callerUserId,
         workspaceId,
         entityType: "workspace_member",
         entityId: member.publicId,
         ipAddress: context.ipAddress,
+        beforeState: { status: member.status },
         afterState: { status: dto.status },
       });
     }
