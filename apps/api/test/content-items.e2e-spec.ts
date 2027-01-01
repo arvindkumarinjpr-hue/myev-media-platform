@@ -122,6 +122,101 @@ describe("Content items (e2e)", () => {
         .send({ title: "Should be denied" });
       expect(denied.status).toBe(404);
     });
+
+    // Audit remediation (review-gate seal).
+    it("merges metadata instead of replacing it, and rejects pipeline-owned keys", async () => {
+      const owner = await loginAsPlatformOwner(ctx);
+      const ws = await createWorkspaceAsOwner(ctx, owner.accessToken);
+      const item = await createBlogItem(ctx, owner.accessToken, ws.publicId);
+      const auth = { Authorization: `Bearer ${owner.accessToken}`, "X-Workspace-Id": ws.publicId };
+      const url = `/api/v1/workspaces/${ws.publicId}/content-items/${item.publicId}`;
+
+      // A real pipeline bag, written the way BlogService does (directly).
+      await ctx.prisma.contentItem.update({ where: { publicId: item.publicId }, data: { metadata: { blogPipeline: { scoring: { passed: false } } } } });
+
+      const forged = await request(ctx.app.getHttpServer())
+        .patch(url)
+        .set(auth)
+        .send({ metadata: { blogPipeline: { scoring: { passed: true } } } });
+      expect(forged.status).toBe(400);
+      expect(forged.body.code).toBe("CONTENT_ITEM_METADATA_KEY_RESERVED");
+
+      const stripped = await request(ctx.app.getHttpServer()).patch(url).set(auth).send({ metadata: { videoPipeline: null } });
+      expect(stripped.status).toBe(400);
+
+      const merged = await request(ctx.app.getHttpServer()).patch(url).set(auth).send({ metadata: { seoScore: 88 } }).expect(200);
+      expect(merged.body.data.metadata).toEqual({ blogPipeline: { scoring: { passed: false } }, seoScore: 88 });
+    });
+
+    it("refuses title/metadata edits once the item has left DRAFT/IN_PROGRESS", async () => {
+      const owner = await loginAsPlatformOwner(ctx);
+      const ws = await createWorkspaceAsOwner(ctx, owner.accessToken);
+      const item = await createVideoItem(ctx, owner.accessToken, ws.publicId);
+      const auth = { Authorization: `Bearer ${owner.accessToken}`, "X-Workspace-Id": ws.publicId };
+      const base = `/api/v1/workspaces/${ws.publicId}/content-items/${item.publicId}`;
+      await request(ctx.app.getHttpServer()).post(`${base}/start`).set(auth).expect(200);
+      await request(ctx.app.getHttpServer()).post(`${base}/submit-for-review`).set(auth).send({}).expect(200);
+
+      const inReview = await request(ctx.app.getHttpServer()).patch(base).set(auth).send({ title: "Changed under review" });
+      expect(inReview.status).toBe(409);
+      expect(inReview.body.code).toBe("CONTENT_ITEM_NOT_EDITABLE");
+
+      await request(ctx.app.getHttpServer()).post(`${base}/approve`).set(auth).send({}).expect(200);
+      const approved = await request(ctx.app.getHttpServer())
+        .patch(base)
+        .set(auth)
+        .send({ metadata: { publishing: { description: "unreviewed" } } });
+      expect(approved.status).toBe(409);
+    });
+
+    it("seals the generic versions route for pipeline-governed items only", async () => {
+      const owner = await loginAsPlatformOwner(ctx);
+      const ws = await createWorkspaceAsOwner(ctx, owner.accessToken);
+      const auth = { Authorization: `Bearer ${owner.accessToken}`, "X-Workspace-Id": ws.publicId };
+
+      const plain = await createVideoItem(ctx, owner.accessToken, ws.publicId);
+      await request(ctx.app.getHttpServer())
+        .post(`/api/v1/workspaces/${ws.publicId}/content-items/${plain.publicId}/versions`)
+        .set(auth)
+        .send({ body: { script: "A revised short script about home EV charging." } })
+        .expect(201);
+
+      const piped = await createVideoItem(ctx, owner.accessToken, ws.publicId);
+      await ctx.prisma.contentItem.update({ where: { publicId: piped.publicId }, data: { metadata: { videoPipeline: { stage: "script" } } } });
+      const sealed = await request(ctx.app.getHttpServer())
+        .post(`/api/v1/workspaces/${ws.publicId}/content-items/${piped.publicId}/versions`)
+        .set(auth)
+        .send({ body: { script: "An unscored replacement script." } });
+      expect(sealed.status).toBe(409);
+      expect(sealed.body.code).toBe("CONTENT_ITEM_VERSION_VIA_PIPELINE");
+
+      const pipedBlog = await createBlogItem(ctx, owner.accessToken, ws.publicId);
+      await ctx.prisma.contentItem.update({ where: { publicId: pipedBlog.publicId }, data: { metadata: { blogPipeline: {} } } });
+      const sealedBlog = await request(ctx.app.getHttpServer())
+        .post(`/api/v1/workspaces/${ws.publicId}/content-items/${pipedBlog.publicId}/versions`)
+        .set(auth)
+        .send({ body: { content: "Unreviewed body" } });
+      expect(sealedBlog.status).toBe(409);
+    });
+
+    it("requires approval permission to delete an item that is in REVIEW or APPROVED", async () => {
+      const owner = await loginAsPlatformOwner(ctx);
+      const ws = await createWorkspaceAsOwner(ctx, owner.accessToken);
+      const item = await createVideoItem(ctx, owner.accessToken, ws.publicId);
+      const auth = { Authorization: `Bearer ${owner.accessToken}`, "X-Workspace-Id": ws.publicId };
+      const base = `/api/v1/workspaces/${ws.publicId}/content-items/${item.publicId}`;
+      await request(ctx.app.getHttpServer()).post(`${base}/start`).set(auth).expect(200);
+      await request(ctx.app.getHttpServer()).post(`${base}/submit-for-review`).set(auth).send({}).expect(200);
+      await request(ctx.app.getHttpServer()).post(`${base}/approve`).set(auth).send({}).expect(200);
+
+      const editor = await addMember(ctx, ws.publicId, "video-editor-delete", "Video Editor");
+      const denied = await request(ctx.app.getHttpServer()).delete(base).set("Authorization", `Bearer ${editor.accessToken}`).set("X-Workspace-Id", ws.publicId);
+      expect(denied.status).toBe(403);
+      expect(denied.body.code).toBe("CONTENT_ITEM_DELETE_REQUIRES_APPROVER");
+
+      const allowed = await request(ctx.app.getHttpServer()).delete(base).set(auth);
+      expect(allowed.status).toBeLessThan(300);
+    });
   });
 
   describe("Creation", () => {

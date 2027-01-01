@@ -8,6 +8,7 @@ import type { AppConfig } from "../../config/configuration";
 import { ContentPermissionResolver, isSupportedContentType, type ContentPermissionAction, type SupportedContentType } from "./content-permission.resolver";
 import { ContentBodyValidator } from "./content-body-validator";
 import { isSeriesProjectCompatible } from "./content-series-compatibility.util";
+import { assertClientMetadataPatchAllowed, hasPipelineBag, mergeClientMetadata } from "./content-metadata-guard";
 import type { CreateContentItemDto } from "./dto/create-content-item.dto";
 import type { UpdateContentItemDto } from "./dto/update-content-item.dto";
 import type { CreateContentVersionDto } from "./dto/create-content-version.dto";
@@ -311,29 +312,49 @@ export class ContentItemsService {
     context: RequestContext,
   ): Promise<ContentItemWithPublicRefs> {
     const item = await this.resolveForAction(workspace.id, actor, itemPublicId, "edit");
+    if (dto.metadata !== undefined) {
+      assertClientMetadataPatchAllowed(item.contentType, dto.metadata);
+    }
     const beforeState = { title: item.title };
 
-    const updated = await this.prisma.contentItem.update({
-      where: { id: item.id },
-      data: {
-        title: dto.title ?? undefined,
-        metadata: dto.metadata !== undefined ? (dto.metadata as Prisma.InputJsonValue) : undefined,
-      },
-      include: WITH_PUBLIC_REFS,
-    });
+    // Audit remediation (review-gate seal): this route previously replaced
+    // `metadata` wholesale, in any status, without a lock — which let an
+    // edit-only user forge or strip the pipeline bags the quality gates
+    // trust, and rewrite an APPROVED item's title/publishing bag. Now:
+    // reserved keys are rejected above, the patch is MERGED under the same
+    // row lock every pipeline write takes, and only DRAFT/IN_PROGRESS
+    // items may be edited at all.
+    return this.prisma.$transaction(async (tx) => {
+      const locked = await this.lockItemOrThrow(tx, item.id);
+      if (!EDITABLE_STATUSES.includes(locked.status)) {
+        throw new ConflictException({ code: "CONTENT_ITEM_NOT_EDITABLE", message: `Cannot edit title or metadata while status is ${locked.status}.` });
+      }
 
-    await this.audit.record({
-      action: "CONTENT_ITEM_UPDATED",
-      actorUserId: actor.internalId,
-      workspaceId: workspace.id,
-      entityType: "content_item",
-      entityId: item.publicId,
-      ipAddress: context.ipAddress,
-      beforeState,
-      afterState: { title: updated.title },
-    });
+      let metadata: Prisma.InputJsonValue | undefined;
+      if (dto.metadata !== undefined) {
+        const current = await tx.contentItem.findUniqueOrThrow({ where: { id: locked.id }, select: { metadata: true } });
+        metadata = mergeClientMetadata(current.metadata, dto.metadata) as Prisma.InputJsonValue;
+      }
 
-    return updated;
+      const updated = await tx.contentItem.update({
+        where: { id: locked.id },
+        data: { title: dto.title ?? undefined, metadata },
+        include: WITH_PUBLIC_REFS,
+      });
+
+      await this.audit.recordWithinTransaction(tx, {
+        action: "CONTENT_ITEM_UPDATED",
+        actorUserId: actor.internalId,
+        workspaceId: workspace.id,
+        entityType: "content_item",
+        entityId: item.publicId,
+        ipAddress: context.ipAddress,
+        beforeState,
+        afterState: { title: updated.title },
+      });
+
+      return updated;
+    });
   }
 
   // ---------------------------------------------------------------------
@@ -348,8 +369,27 @@ export class ContentItemsService {
     itemPublicId: string,
     dto: CreateContentVersionDto,
     context: RequestContext,
+    // Audit remediation (review-gate seal), same pattern as
+    // submitForReview's via*Pipeline flags: a pipeline-governed item's
+    // body may only change through its own pipeline service, which keeps
+    // QA/scoring/provenance in step with the body. The generic public
+    // route never sets this flag (it is not part of any DTO), so it can
+    // no longer slip an unscored, un-QA'd body under an already-passed
+    // gate. A plain Module 1E BLOG/VIDEO item (no pipeline bag) is
+    // unaffected.
+    options?: { viaPipeline?: boolean },
   ): Promise<ContentItemWithPublicRefs> {
     const item = await this.resolveForAction(workspace.id, actor, itemPublicId, "edit");
+    const pipelineGoverned =
+      item.contentType === "SOCIAL_POST" ||
+      (item.contentType === "BLOG" && hasPipelineBag(item.metadata, "blogPipeline")) ||
+      (item.contentType === "VIDEO" && hasPipelineBag(item.metadata, "videoPipeline"));
+    if (pipelineGoverned && !options?.viaPipeline) {
+      throw new ConflictException({
+        code: "CONTENT_ITEM_VERSION_VIA_PIPELINE",
+        message: "This content item is managed by its content pipeline; its body can only be changed through that pipeline's own routes.",
+      });
+    }
     // item.contentType is guaranteed supported — create() gates it and
     // nothing in this module ever produces an unsupported-type row. Cast
     // to the real SupportedContentType union (was stale-narrowed to just
@@ -696,8 +736,18 @@ export class ContentItemsService {
 
   async remove(workspace: { id: string }, actor: ContentActor, itemPublicId: string, context: RequestContext): Promise<void> {
     const item = await this.resolveForAction(workspace.id, actor, itemPublicId, "edit");
+    // Audit remediation: deleting an item that is under review or already
+    // approved is a review-level decision, not an edit — require the same
+    // authority that could approve/reject it.
+    const canApprove = await this.permissions.can(actor.publicId, workspace.id, "approve", item.contentType);
     await this.prisma.$transaction(async (tx) => {
       const locked = await this.lockItemOrThrow(tx, item.id);
+      if ((locked.status === "REVIEW" || locked.status === "APPROVED") && !canApprove) {
+        throw new ForbiddenException({
+          code: "CONTENT_ITEM_DELETE_REQUIRES_APPROVER",
+          message: `Deleting a content item in status ${locked.status} requires approval permission.`,
+        });
+      }
       await tx.contentItem.update({ where: { id: locked.id }, data: { status: "DELETED", deletedAt: new Date() } });
       await this.audit.recordWithinTransaction(tx, {
         action: "CONTENT_ITEM_DELETED",

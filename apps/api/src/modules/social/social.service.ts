@@ -212,7 +212,7 @@ export class SocialService {
       mediaAssetId = asset.id;
     }
 
-    const updated = await this.contentItems.createVersion(workspace, actor, itemPublicId, { body }, ctx);
+    const updated = await this.contentItems.createVersion(workspace, actor, itemPublicId, { body }, ctx, { viaPipeline: true });
 
     if (mediaAssetId) {
       const socialPost = await this.prisma.socialPost.findFirstOrThrow({ where: { contentItemId: item.id, workspaceId: workspace.id }, select: { id: true } });
