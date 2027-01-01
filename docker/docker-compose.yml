@@ -129,7 +129,7 @@ services:
     # No `ports:` — not reachable from the host, including the MinIO console.
 
   mailpit:
-    image: axllent/mailpit:v1.30.6
+    image: axllent/mailpit:v1.35.1
     restart: unless-stopped
     networks:
       - myev-internal
